@@ -43,7 +43,7 @@ export const ACCOUNTS: Record<AccountId, AccountInfo> = {
     linkNote:
       "Omega Zap is an unofficial client. Your phone only offers the message history while linking: without it, chats appear as new messages arrive.",
     logoutConfirm:
-      "Log out of Signal on this computer? Chats saved here are deleted. Signal only lets the phone remove a linked device, so also remove “Omega Zap” under Linked devices there.",
+      "Log out of Signal on this computer? Chats saved here are deleted. Signal only lets the phone remove a linked device, so also remove this computer under Linked devices there.",
     emptyText:
       "No chats yet. Older messages only come over when you choose Transfer message history while linking; new ones appear as they arrive.",
   },

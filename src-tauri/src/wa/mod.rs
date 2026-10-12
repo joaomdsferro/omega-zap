@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use whatsapp_rust::download::{DownloadParams, MediaType};
@@ -471,7 +471,7 @@ impl WaManager {
             .with_backend(backend)
             .with_device_props(
                 DevicePropsOverride::new()
-                    .with_os("Omega Zap")
+                    .with_os(self.app.state::<crate::device_name::DeviceName>().full())
                     .with_platform_type(wa::device_props::PlatformType::CHROME),
             )
             .with_event_delivery(EventDelivery::Ordered { capacity: 8192 })

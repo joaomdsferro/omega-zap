@@ -1,5 +1,6 @@
 mod account;
 mod badge_font;
+mod device_name;
 mod dropped;
 #[cfg(debug_assertions)]
 mod devfiles;
@@ -290,6 +291,7 @@ pub fn run() {
             #[cfg(debug_assertions)]
             devfiles::start(dir.clone());
             app.manage(tray::Background::new(dir.clone()));
+            app.manage(device_name::DeviceName::new(dir.clone()));
             let signal = signal::SignalManager::new(app.handle().clone(), dir.join("signal"))?;
             let manager = wa::WaManager::new(app.handle().clone(), dir)?;
             manager.start();
@@ -313,6 +315,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             dropped::read_dropped_file,
+            device_name::device_label,
+            device_name::set_device_label,
             wa::commands::wa_status,
             wa::commands::wa_start_linking,
             wa::commands::wa_cancel_linking,
