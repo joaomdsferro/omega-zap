@@ -1283,6 +1283,12 @@ impl WaManager {
         let Some(client) = self.client().await else {
             return;
         };
+        // Right after linking, the name the server needs for presence is
+        // still on its way; its arrival announces again.
+        if !client.is_connected() || client.push_name().is_empty() {
+            self.announced.store(0, Ordering::Release);
+            return;
+        }
         let active = self.active.load(Ordering::Acquire);
         if self.announced.swap(if active { 2 } else { 1 }, Ordering::AcqRel) == if active { 2 } else { 1 } {
             return;
@@ -2130,6 +2136,11 @@ impl WaManager {
                 self.sync_participants(generation, client.clone());
                 self.sync_blocklist(generation, client.clone());
                 self.sync_avatars(generation, client);
+            }
+            Event::SelfPushNameUpdated(_) => {
+                self.remember_identity(&client);
+                let mgr = self.clone();
+                tauri::async_runtime::spawn(async move { mgr.announce_presence().await });
             }
             Event::Disconnected(_) if self.is_linked() => {
                 self.set_status(|s| s.state = WaState::Connecting);
