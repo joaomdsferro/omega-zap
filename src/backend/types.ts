@@ -656,6 +656,8 @@ export interface ChatBackend {
   mediaUrl?(chatId: string, messageId: string, index?: number): Promise<string>;
   /** Downloads an attachment if needed and opens it in the system's app for its type. */
   openMedia?(chatId: string, messageId: string, index: number): Promise<void>;
+  /** Downloads an attachment if needed and saves a copy in the Downloads folder, returning its path there. */
+  saveMedia?(chatId: string, messageId: string, index: number): Promise<string>;
   /** Downloads the full-size picture of a message's link card if needed and returns where to load it from. */
   linkThumbnailUrl?(chatId: string, messageId: string): Promise<string>;
   /** Adds our reaction, or removes it when it is already that emoji. */

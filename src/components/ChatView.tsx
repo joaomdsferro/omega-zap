@@ -20,7 +20,7 @@ import { canForward } from "./ForwardDialog";
 import { MessageBubble } from "./MessageBubble";
 import { PinnedBar } from "./PinnedBar";
 import { PinDialog } from "./PinDialog";
-import { BlockedIcon, CheckIcon, ChevronDownIcon, ClearIcon, CloseIcon, ExitIcon, ForwardIcon, InfoIcon, MoreIcon, MuteIcon, PinIcon, SelectIcon, StarIcon, TimerIcon, TrashIcon } from "./Icons";
+import { BlockedIcon, CheckIcon, ChevronDownIcon, ClearIcon, CloseIcon, DownloadIcon, ExitIcon, ForwardIcon, InfoIcon, MoreIcon, MuteIcon, PinIcon, SelectIcon, StarIcon, TimerIcon, TrashIcon } from "./Icons";
 import { PopupMenu, type MenuEntry } from "./PopupMenu";
 import { ChatSearch, searchChat } from "./ChatSearch";
 import { searchWords } from "../lib/search";
@@ -56,6 +56,8 @@ interface ChatViewProps {
   loadMedia?: LoadMedia;
   /** Opens a document in the system's app for it. */
   openMedia?: (message: Message, index: number) => Promise<void>;
+  /** Saves an attachment in the Downloads folder and returns its path there. */
+  saveMedia?: (message: Message, index: number) => Promise<string>;
   /** Where to load the full-size picture of a message's link card from. */
   loadLinkThumbnail?: (message: Message) => Promise<string>;
   /** Reacts to a message, when the account supports it. */
@@ -125,7 +127,7 @@ interface ChatViewProps {
   pinsTick?: number;
 }
 
-export function ChatView({ chat, messages, subtitle, showAccount, canSend, cannotSendReason, onSend, canAttach, onSendMedia, stickers, voice, onError, loadMedia, openMedia, loadLinkThumbnail, onReact, onStar, onForward, onDelete, onEdit, onVote, onMessageNumber, focusMessageId, onFocused, onLoadOlder, historyTick, searchMessages, completeHistory, loadPerson, loadPersonDetails, onMessagePerson, onOpenChatId, onStarred, onMuteChat, onSetDisappearing, onRespondRequest, onBlock, onClearChat, onDeleteChat, onExitGroup, onEditGroup, onChangeMembers, loadContacts, groupTick, onTyping, loadPinned, onPin, pinsTick, loadGroup, loadGroupDetails }: ChatViewProps) {
+export function ChatView({ chat, messages, subtitle, showAccount, canSend, cannotSendReason, onSend, canAttach, onSendMedia, stickers, voice, onError, loadMedia, openMedia, saveMedia, loadLinkThumbnail, onReact, onStar, onForward, onDelete, onEdit, onVote, onMessageNumber, focusMessageId, onFocused, onLoadOlder, historyTick, searchMessages, completeHistory, loadPerson, loadPersonDetails, onMessagePerson, onOpenChatId, onStarred, onMuteChat, onSetDisappearing, onRespondRequest, onBlock, onClearChat, onDeleteChat, onExitGroup, onEditGroup, onChangeMembers, loadContacts, groupTick, onTyping, loadPinned, onPin, pinsTick, loadGroup, loadGroupDetails }: ChatViewProps) {
   const [personId, setPersonId] = useState<string | null>(null);
   const closePerson = useCallback(() => setPersonId(null), []);
   const loadShownPerson = useCallback(() => loadPerson!(personId!), [loadPerson, personId]);
@@ -599,6 +601,51 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
     };
   }, [stickers]);
 
+  /** What the last download did, shown for a few seconds once it is over. */
+  const [downloadNote, setDownloadNote] = useState<{ text: string; done: boolean } | null>(null);
+  useEffect(() => {
+    if (!downloadNote?.done) return;
+    const timer = setTimeout(() => setDownloadNote(null), 4000);
+    return () => clearTimeout(timer);
+  }, [downloadNote]);
+
+  /** Saves every attachment of the messages in the Downloads folder, one after another. */
+  const download = useMemo(() => {
+    if (!saveMedia) return undefined;
+    return async (list: Message[]) => {
+      const files = list.flatMap((m) => Array.from({ length: attachmentCount(m) }, (_, index) => ({ m, index })));
+      if (!files.length) return;
+      const many = `${files.length} files`;
+      setDownloadNote({ text: files.length === 1 ? "Downloading…" : `Downloading ${many}…`, done: false });
+      const saved: string[] = [];
+      let failure = "";
+      for (const { m, index } of files) {
+        try {
+          saved.push(await saveMedia(m, index));
+        } catch (e) {
+          failure = String(e);
+        }
+      }
+      if (saved.length === files.length) {
+        const name = saved[0].slice(Math.max(saved[0].lastIndexOf("/"), saved[0].lastIndexOf("\\")) + 1);
+        setDownloadNote({ text: files.length === 1 ? `${name} saved to Downloads` : `${many} saved to Downloads`, done: true });
+      } else {
+        setDownloadNote(null);
+        reportError.current?.(saved.length ? `${saved.length} of ${many} saved to Downloads. ${failure}` : failure);
+      }
+    };
+  }, [saveMedia]);
+
+  const messageActions = useMemo(() => {
+    if (!download && !stickerActions) return undefined;
+    return (message: Message): MenuEntry[] => [
+      ...(download && attachmentCount(message)
+        ? [{ label: "Download", icon: <DownloadIcon size={20} />, onSelect: () => void download([message]) }]
+        : []),
+      ...(stickerActions?.(message) ?? []),
+    ];
+  }, [download, stickerActions]);
+
   const addPack = useMemo(() => {
     const add = stickers?.addSharedPack;
     if (!add) return undefined;
@@ -894,7 +941,7 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
                     pinned={pinnedIds.has(message.id)}
                     onPin={togglePin}
                     onSelect={startSelecting}
-                    moreActions={stickerActions}
+                    moreActions={messageActions}
                   />,
                   message.fromMe,
                 );
@@ -1073,8 +1120,24 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
               : undefined
           }
           forwardNote={chosen.some((m) => !canForward(m)) ? "Some of these messages can't be forwarded" : undefined}
+          onDownload={
+            download && chosen.some((m) => attachmentCount(m) > 0)
+              ? () => {
+                  void download(chosen);
+                  stopSelecting();
+                }
+              : undefined
+          }
           onClose={stopSelecting}
         />
+      ) : null}
+      {downloadNote ? (
+        <div
+          role="status"
+          className="pointer-events-none fixed bottom-24 left-1/2 z-50 max-w-120 -translate-x-1/2 truncate rounded-lg bg-(--overlay) px-4 py-2.5 text-[14px] text-white animate-fade-rise"
+        >
+          {downloadNote.text}
+        </div>
       ) : null}
       {/* Kept while selecting, so what was typed stays. */}
       <div className={selection ? "hidden" : "contents"}>
@@ -1203,11 +1266,13 @@ interface SelectionBarProps {
   onForward?: () => void;
   /** Why Forward is off, when it is off for some of the messages. */
   forwardNote?: string;
+  /** Saves the picked messages' files in the Downloads folder. */
+  onDownload?: () => void;
   onClose: () => void;
 }
 
 /** Takes the composer's place while messages are being selected. */
-function SelectionBar({ count, starred, onStar, onDelete, onForward, forwardNote, onClose }: SelectionBarProps) {
+function SelectionBar({ count, starred, onStar, onDelete, onForward, forwardNote, onDownload, onClose }: SelectionBarProps) {
   const button =
     "flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-(--icon) hover:bg-(--hover-bg) disabled:opacity-40 disabled:hover:bg-transparent";
   return (
@@ -1224,11 +1289,20 @@ function SelectionBar({ count, starred, onStar, onDelete, onForward, forwardNote
       <button type="button" onClick={onDelete} disabled={!onDelete} aria-label="Delete" title="Delete" className={button}>
         <TrashIcon size={22} />
       </button>
+      <button type="button" onClick={onDownload} disabled={!onDownload} aria-label="Download" title={onDownload ? "Download to the Downloads folder" : "No files to download"} className={button}>
+        <DownloadIcon size={22} />
+      </button>
       <button type="button" onClick={onForward} disabled={!onForward} aria-label="Forward" title={forwardNote ?? "Forward"} className={button}>
         <ForwardIcon size={22} />
       </button>
     </div>
   );
+}
+
+/** How many files a message carries that can be saved. */
+function attachmentCount(message: Message): number {
+  if (message.deleted) return 0;
+  return message.attachments?.length ?? (message.hasMedia ? 1 : 0);
 }
 
 /** How far below the top of the view the unread divider lands, clear of the day chip. */

@@ -945,6 +945,13 @@ impl SignalManager {
             .map_err(|e| format!("The attachment could not be opened: {e}"))
     }
 
+    /// Downloads an attachment if needed and saves a copy in the Downloads
+    /// folder, returning where it went.
+    pub async fn save_media(&self, chat_id: &str, message_id: &str, index: usize) -> Result<String, String> {
+        let name = self.fetch_media(chat_id, message_id, index).await?;
+        crate::account::save_to_downloads(&self.app, &self.dir.join(MEDIA_DIR).join(&name))
+    }
+
     /// Adds the release notes Signal published since the last look to the
     /// "Signal" chat, as Signal's own apps do. Read at most every few hours.
     fn check_release_notes(self: &Arc<Self>) {

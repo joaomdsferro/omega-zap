@@ -6,6 +6,22 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
+/// Saves a decrypted copy of a downloaded file in the Downloads folder, as
+/// WhatsApp and Signal do, and returns where it went.
+pub fn save_to_downloads(app: &tauri::AppHandle, src: &Path) -> Result<String, String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().home_dir())
+        .map_err(|e| format!("No Downloads folder: {e}"))?;
+    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    crate::vault::get()
+        .save_copy(src, &dir, &name)
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|e| format!("The file could not be saved: {e}"))
+}
+
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountState {

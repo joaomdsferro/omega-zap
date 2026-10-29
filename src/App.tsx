@@ -720,6 +720,11 @@ function Shell() {
     return open ? (message: Message, index: number) => open(message.chatId, message.id, index) : undefined;
   }, [selectedBackend]);
 
+  const saveMedia = useMemo(() => {
+    const save = selectedBackend?.saveMedia;
+    return save ? (message: Message, index: number) => save(message.chatId, message.id, index) : undefined;
+  }, [selectedBackend]);
+
   const loadLinkThumbnail = useMemo(() => {
     const load = selectedBackend?.linkThumbnailUrl;
     return load ? (message: Message) => load(message.chatId, message.id) : undefined;
@@ -1401,6 +1406,7 @@ function Shell() {
         onError={setError}
         loadMedia={loadMedia}
         openMedia={openMedia}
+        saveMedia={saveMedia}
         loadLinkThumbnail={loadLinkThumbnail}
         onReact={canSend ? react : undefined}
         // Signal's stars stay on this computer; WhatsApp's go to the phone.

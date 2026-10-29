@@ -268,6 +268,30 @@ impl Vault {
         Ok(out)
     }
 
+    /// A decrypted copy of a file kept in `dir`, the user's own folder, as
+    /// `name`, or as "name (2)" and so on when that is taken. Returns where it went.
+    pub fn save_copy(&self, path: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+        let plain = self.read(path)?;
+        fs::create_dir_all(dir)?;
+        let name = name.replace(['/', '\\'], "_");
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+            _ => (name.clone(), String::new()),
+        };
+        for n in 1.. {
+            let out = dir.join(if n == 1 { name.clone() } else { format!("{stem} ({n}){ext}") });
+            match OpenOptions::new().write(true).create_new(true).open(&out) {
+                Ok(mut file) => {
+                    file.write_all(&plain)?;
+                    return Ok(out);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
     /// Seals a file in place, streaming, if it is not sealed yet.
     pub fn seal_file(&self, path: &Path) -> io::Result<()> {
         let mut src = File::open(path)?;
@@ -714,6 +738,23 @@ mod tests {
         assert!(w.write_all(b"more").is_err());
         w.finish().unwrap();
         assert_eq!(v.read(&path).unwrap(), b"second try");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_copies_take_a_free_name() {
+        let v = vault();
+        let dir = std::env::temp_dir().join(format!("oz-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sealed = dir.join("sealed");
+        fs::write(&sealed, v.seal_bytes(b"sheet")).unwrap();
+        let out = dir.join("out");
+        assert_eq!(v.save_copy(&sealed, &out, "Report.xlsx").unwrap(), out.join("Report.xlsx"));
+        assert_eq!(v.save_copy(&sealed, &out, "Report.xlsx").unwrap(), out.join("Report (2).xlsx"));
+        assert_eq!(v.save_copy(&sealed, &out, "notes").unwrap(), out.join("notes"));
+        assert_eq!(v.save_copy(&sealed, &out, "notes").unwrap(), out.join("notes (2)"));
+        assert_eq!(fs::read(out.join("Report (2).xlsx")).unwrap(), b"sheet");
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -97,6 +97,11 @@ pub fn tg_open_media(mgr: Mgr<'_>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn tg_save_media(mgr: Mgr<'_>) -> Result<String, String> {
+    mgr.not_yet()
+}
+
+#[tauri::command]
 pub fn tg_lists(mgr: Mgr<'_>) -> Vec<ListDto> {
     mgr.lists()
 }

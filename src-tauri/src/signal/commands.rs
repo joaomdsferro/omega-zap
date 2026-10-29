@@ -147,6 +147,16 @@ pub async fn signal_open_media(
 }
 
 #[tauri::command]
+pub async fn signal_save_media(
+    mgr: Mgr<'_>,
+    chat_id: String,
+    message_id: String,
+    index: Option<usize>,
+) -> Result<String, String> {
+    mgr.save_media(&chat_id, &message_id, index.unwrap_or(0)).await
+}
+
+#[tauri::command]
 pub async fn signal_react(
     mgr: Mgr<'_>,
     chat_id: String,
