@@ -18,9 +18,10 @@ pub fn key(purpose: &str) -> String {
     vault::sqlcipher_key(&vault::get().derive(purpose))
 }
 
-/// Keys a fresh connection and checks the key opens the database.
+/// Keys a fresh connection and checks the key opens the database. The check
+/// is the connection's first read, so it needs the busy timeout already set.
 pub fn unlock(conn: &mut SqliteConnection, key: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    conn.batch_execute(&format!("PRAGMA key = \"{key}\"; SELECT count(*) FROM sqlite_master;"))?;
+    conn.batch_execute(&format!("PRAGMA key = \"{key}\"; PRAGMA busy_timeout = 30000; SELECT count(*) FROM sqlite_master;"))?;
     Ok(())
 }
 
