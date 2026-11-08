@@ -196,6 +196,9 @@ pub struct SignalManager {
     next_request: AtomicU64,
     /// Commands the bridge has yet to answer. Only some answers carry a value.
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Option<String>, String>>>>,
+    /// Read receipts for chats read while Signal was offline, as (messages,
+    /// quiet). Sent once it connects, or the phone and the senders never learn.
+    unsent_reads: Mutex<Vec<(Vec<serde_json::Value>, bool)>>,
     /// When Signal's release notes were last read, and whether they are being read.
     notes_checked_ms: AtomicI64,
     notes_running: AtomicBool,
@@ -328,6 +331,7 @@ impl SignalManager {
             avatars_running: AtomicBool::new(false),
             next_request: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            unsent_reads: Mutex::new(Vec::new()),
             notes_checked_ms: AtomicI64::new(0),
             notes_running: AtomicBool::new(false),
             sticker_packs: Mutex::new(if linked { stickers::Packs::load(&dir) } else { stickers::Packs::default() }),
@@ -475,6 +479,7 @@ impl SignalManager {
     }
 
     fn wipe_files(&self) {
+        lock(&self.unsent_reads).clear();
         let names = [
             SESSION_FILE.to_string(),
             format!("{SESSION_FILE}-wal"),
@@ -825,13 +830,31 @@ impl SignalManager {
         if messages.is_empty() {
             return;
         }
+        self.send_read_receipts(messages, quiet);
+    }
+
+    fn send_read_receipts(self: &Arc<Self>, messages: Vec<serde_json::Value>, quiet: bool) {
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
             let command = serde_json::json!({ "cmd": "read", "messages": messages, "ts": now_ms(), "quiet": quiet });
             if let Err(e) = mgr.request(command, SEND_TIMEOUT).await {
-                log::warn!("signal: read receipts not sent: {e}");
+                // The chat is already read here, so nothing would try again.
+                if lock(&mgr.status).state != AccountState::Connected {
+                    lock(&mgr.unsent_reads).push((messages, quiet));
+                    log::info!("signal: read receipts kept until Signal connects");
+                } else {
+                    log::warn!("signal: read receipts not sent: {e}");
+                }
             }
         });
+    }
+
+    /// Sends the read receipts kept while Signal was offline.
+    fn flush_read_receipts(self: &Arc<Self>) {
+        let unsent = std::mem::take(&mut *lock(&self.unsent_reads));
+        for (messages, quiet) in unsent {
+            self.send_read_receipts(messages, quiet);
+        }
     }
 
     /// Sends a command to the bridge and waits for it to report back.
@@ -1530,6 +1553,7 @@ impl SignalManager {
                         s.state = AccountState::Connected;
                         s.error = None;
                     });
+                    self.flush_read_receipts();
                     self.sync_avatars();
                     self.check_release_notes();
                 }
