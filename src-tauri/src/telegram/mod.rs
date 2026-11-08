@@ -352,7 +352,13 @@ impl TgManager {
 
         // Listening first, so nothing that arrives while the list loads is lost.
         let mut stream = client
-            .stream_updates(updates, UpdatesConfiguration { catch_up: true, ..Default::default() })
+            .stream_updates(updates, UpdatesConfiguration {
+                    catch_up: true,
+                    // The default of 100 drops updates when catching up after
+                    // a long time away, and with them new messages and edits.
+                    update_queue_limit: None,
+                    ..Default::default()
+                })
             .await
             .map_err(|e| format!("Could not follow Telegram's updates: {e}"))?;
         let mgr = self.clone();
