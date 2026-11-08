@@ -232,6 +232,10 @@ pub struct WaManager {
     /// Wakes the refresh / save loop, which otherwise sleeps.
     wake: tokio::sync::Notify,
     avatars_running: AtomicBool,
+    /// Pictures replaced or removed in the last avatar sync. They are deleted
+    /// when the next one starts, once the window has the new names, so it
+    /// never asks for a file that is already gone.
+    retired_avatars: Mutex<Vec<PathBuf>>,
     /// Messages each chat got from the phone on request, since last looked at.
     on_demand: Mutex<HashMap<String, u32>>,
     /// Rung when the phone answers a request for older messages.
@@ -332,6 +336,7 @@ impl WaManager {
             save_dirty: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             avatars_running: AtomicBool::new(false),
+            retired_avatars: Mutex::new(Vec::new()),
             on_demand: Mutex::new(HashMap::new()),
             on_demand_answered: tokio::sync::Notify::new(),
             backfill_for: AtomicU64::new(u64::MAX),
@@ -2215,14 +2220,14 @@ impl WaManager {
                     .write(&file, &response.body)
                     .map_err(|e| format!("could not save {}: {e}", file.display()))?;
                 if let Some(old) = stored.filter(|old| *old != picture.id) {
-                    let _ = fs::remove_file(dir.join(store::avatar_file(owner, old)));
+                    lock(&self.retired_avatars).push(dir.join(store::avatar_file(owner, old)));
                 }
                 Ok(Some(picture.id))
             }
             ProfilePictureLookup::Unchanged => Ok(on_disk.map(str::to_string)),
             ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized => {
                 if let Some(old) = stored {
-                    let _ = fs::remove_file(dir.join(store::avatar_file(owner, old)));
+                    lock(&self.retired_avatars).push(dir.join(store::avatar_file(owner, old)));
                 }
                 Ok(None)
             }
@@ -2235,6 +2240,9 @@ impl WaManager {
         let dir = self.dir.join(AVATAR_DIR);
         if let Err(e) = secure_dir(&dir) {
             return log::warn!("whatsapp: could not create {}: {e}", dir.display());
+        }
+        for old in std::mem::take(&mut *lock(&self.retired_avatars)) {
+            let _ = fs::remove_file(old);
         }
         let own = lock(&self.store).own_avatar_due();
         if let Some((id, stored)) = own
