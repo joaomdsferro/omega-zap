@@ -147,6 +147,11 @@ pub async fn wa_leave_group(mgr: Mgr<'_>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn wa_create_group(mgr: Mgr<'_>, name: String, members: Vec<String>) -> Result<crate::store::CreatedGroupDto, String> {
+    mgr.create_group(&name, members).await
+}
+
+#[tauri::command]
 pub async fn wa_edit_group(
     mgr: Mgr<'_>,
     id: String,

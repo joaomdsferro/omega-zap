@@ -411,6 +411,7 @@ pub fn run() {
             wa::commands::wa_delete_chat,
             wa::commands::wa_set_blocked,
             wa::commands::wa_leave_group,
+            wa::commands::wa_create_group,
             wa::commands::wa_edit_group,
             wa::commands::wa_change_members,
             wa::commands::wa_clear_chat,

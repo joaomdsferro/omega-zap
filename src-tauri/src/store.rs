@@ -900,6 +900,14 @@ pub struct MemberDto {
     pub about: Option<String>,
 }
 
+/// A group just made: its id, and who could not be added to it.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedGroupDto {
+    pub id: String,
+    pub not_added: Vec<String>,
+}
+
 /// A group's info, as the UI shows it beside the chat.
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -2501,6 +2509,17 @@ impl ChatStore {
         if let Some(chat) = self.chat_for_state(jid) {
             chat.muted_until_ms = muted_until_ms;
         }
+    }
+
+    /// Lists a group we just made, at the top, before any message is in it.
+    pub fn add_created_group(&mut self, jid: &str, name: &str) {
+        let chat_id = self.canonical(jid);
+        self.cleared.remove(&chat_id);
+        let chat = self.chats.entry(chat_id).or_default();
+        chat.is_group = true;
+        chat.name = Some(name.trim().to_string());
+        chat.left = false;
+        chat.last_ts_ms = chat.last_ts_ms.max(now_ms());
     }
 
     /// Names a group chat from its metadata, which can arrive before any message.

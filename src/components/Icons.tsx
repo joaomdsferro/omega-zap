@@ -306,6 +306,14 @@ export const AddPersonIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** Two people: a group, and making one. */
+export const GroupIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="9" cy="8" r="3.5" />
+    <path d="M2.5 20a6.5 6.5 0 0 1 13 0M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18 14.4a6.5 6.5 0 0 1 3.5 5.6" />
+  </Svg>
+);
+
 /** The mark on a message its sender deleted, and blocking someone. */
 export const BlockedIcon = (p: IconProps) => (
   <Svg {...p}>

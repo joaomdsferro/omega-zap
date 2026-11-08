@@ -692,6 +692,8 @@ export interface ChatBackend {
   setArchived?(chatId: string, archived: boolean): Promise<void>;
   /** Pins a chat to the top of the list, or unpins it. */
   setPinned?(chatId: string, pinned: boolean): Promise<void>;
+  /** Makes a group with these people in it; says its id and who could not be added. */
+  createGroup?(name: string, members: string[]): Promise<{ id: string; notAdded: string[] }>;
   /** Leaves a group; its chat stays, read-only. */
   leaveGroup?(id: string): Promise<void>;
   /** Renames a group or changes its description (empty removes it). */

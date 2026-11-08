@@ -326,6 +326,7 @@ export class TauriBackend implements ChatBackend {
   setBlocked?: (id: string, blocked: boolean) => Promise<void>;
   respondRequest?: (chatId: string, action: RequestAnswer) => Promise<void>;
   setDisappearing?: (chatId: string, secs: number) => Promise<Message>;
+  createGroup?: (name: string, members: string[]) => Promise<{ id: string; notAdded: string[] }>;
   leaveGroup?: (id: string) => Promise<void>;
   editGroup?: (id: string, changes: { name?: string; description?: string }) => Promise<GroupInfo>;
   changeMembers?: (id: string, change: MemberChange, members: string[]) => Promise<GroupInfo>;
@@ -439,6 +440,7 @@ export class TauriBackend implements ChatBackend {
       this.setPrivacy = (category, value) => this.invoke("wa_set_privacy", { category, value });
       this.setBlocked = (id, blocked) => this.invoke("wa_set_blocked", { id, blocked });
       this.leaveGroup = (id) => this.invoke("wa_leave_group", { id });
+      this.createGroup = (name, members) => this.invoke<{ id: string; notAdded: string[] }>("wa_create_group", { name, members });
       this.editGroup = async (id, { name, description }) =>
         toGroupInfo(await this.invoke<RawGroupInfo>("wa_edit_group", { id, name: name ?? null, description: description ?? null }), account);
       this.changeMembers = async (id, change, members) =>

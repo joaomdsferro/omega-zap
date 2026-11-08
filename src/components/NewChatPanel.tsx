@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import type { Contact } from "../backend";
 import { AccountBadge } from "./AccountBadge";
 import { Avatar } from "./Avatar";
-import { BackIcon, SearchIcon } from "./Icons";
+import { BackIcon, GroupIcon, SearchIcon } from "./Icons";
 import { useVirtualRows } from "../lib/useVirtualRows";
 
 interface NewChatPanelProps {
@@ -14,6 +14,8 @@ interface NewChatPanelProps {
   lookupNumber?: (phone: string) => Promise<Contact | null>;
   /** Named in the hint, e.g. "WhatsApp". */
   lookupLabel?: string;
+  /** Starts making a group, on the networks that can. */
+  onNewGroup?: () => void;
   onBack: () => void;
   onOpen: (contact: Contact) => void;
 }
@@ -58,7 +60,7 @@ function Row({ contact, showAccount, title, subtitle, onClick }: { contact: Cont
   );
 }
 
-export function NewChatPanel({ contacts, showAccount, lookupNumber, lookupLabel, onBack, onOpen }: NewChatPanelProps) {
+export function NewChatPanel({ contacts, showAccount, lookupNumber, lookupLabel, onNewGroup, onBack, onOpen }: NewChatPanelProps) {
   const [query, setQuery] = useState("");
   const [checking, setChecking] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -156,6 +158,18 @@ export function NewChatPanel({ contacts, showAccount, lookupNumber, lookupLabel,
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
+        {onNewGroup && !q ? (
+          <button
+            type="button"
+            onClick={onNewGroup}
+            className="flex h-18 w-full items-center gap-4 px-4 text-left hover:bg-(--hover-bg)"
+          >
+            <span className="flex h-12.25 w-12.25 shrink-0 items-center justify-center rounded-full bg-(--accent) text-(--on-accent)" aria-hidden>
+              <GroupIcon size={24} />
+            </span>
+            <span className="truncate text-[17px] text-(--text-primary)">New group</span>
+          </button>
+        ) : null}
         {looksLikeNumber && lookupNumber ? (
           <div className="border-b border-(--divider) pb-1">
             <button

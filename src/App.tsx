@@ -30,6 +30,7 @@ import { LinkScreen } from "./components/LinkScreen";
 import { ListEditor, chatKey } from "./components/ListEditor";
 import { NavRail, type RailAccount, type SidebarView } from "./components/NavRail";
 import { NewChatPanel } from "./components/NewChatPanel";
+import { NewGroupPanel } from "./components/NewGroupPanel";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { isTauri } from "./lib/platform";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -269,7 +270,7 @@ function Shell() {
 
   const [view, setView] = useState<SidebarView>("chats");
   /** What the chat list side shows while on the chats view. */
-  const [panel, setPanel] = useState<"chats" | "new-chat" | "starred">("chats");
+  const [panel, setPanel] = useState<"chats" | "new-chat" | "new-group" | "starred">("chats");
   const [listsBy, setListsBy] = useState<Map<ChatBackend, CustomList[]>>(new Map());
   /** A chat opened from the contacts that has no messages yet, so isn't listed. */
   const [draft, setDraft] = useState<Chat | null>(null);
@@ -1098,7 +1099,7 @@ function Shell() {
   // Contacts and starred messages load each time their panel opens, and
   // starred ones again when anything changes.
   useEffect(() => {
-    if (panel !== "new-chat") return;
+    if (panel !== "new-chat" && panel !== "new-group") return;
     let alive = true;
     setContacts(null);
     Promise.all(shown.map((backend) => backend.listContacts()))
@@ -1167,6 +1168,20 @@ function Shell() {
         return saved ?? { id, account: numberBackend.account, name, initials: initialsFor(name), avatarHue: hueFor(id) };
       }
     : undefined;
+  // Groups are made on the first account shown that can make one: WhatsApp.
+  const groupBackend = shown.find((b) => b.createGroup);
+  async function createGroup(name: string, members: Contact[]) {
+    const made = await groupBackend!.createGroup!(name, members.map((m) => m.id));
+    setPanel("chats");
+    const account = groupBackend!.account;
+    if (!chats.some((c) => c.account === account && c.id === made.id)) {
+      setDraft({ id: made.id, account, name, initials: initialsFor(name), avatarHue: hueFor(made.id), lastMessage: "", lastAt: new Date().toISOString(), unread: 0, isGroup: true });
+    }
+    openChat(account, made.id);
+    if (made.notAdded.length) {
+      setError(`${made.notAdded.join(", ")} could not be added: their privacy settings only let them join by an invite link.`);
+    }
+  }
   /** Opens a chat with a number from a contact card, named as the card names it unless it is saved. */
   async function messageNumber(waId: string, name: string) {
     try {
@@ -1517,8 +1532,15 @@ function Shell() {
             showAccount={showAccount}
             lookupNumber={lookupNumber}
             lookupLabel={numberBackend ? ACCOUNTS[numberBackend.account].label : undefined}
+            onNewGroup={groupBackend ? () => setPanel("new-group") : undefined}
             onBack={() => setPanel("chats")}
             onOpen={openContact}
+          />
+        ) : view === "chats" && panel === "new-group" && groupBackend ? (
+          <NewGroupPanel
+            contacts={namedContacts?.filter((c) => c.account === groupBackend.account) ?? null}
+            onBack={() => setPanel("new-chat")}
+            onCreate={createGroup}
           />
         ) : view === "chats" && panel === "starred" ? (
           <StarredPanel

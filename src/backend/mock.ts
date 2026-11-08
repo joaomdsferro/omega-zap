@@ -111,6 +111,36 @@ export class MockBackend implements ChatBackend {
     };
   }
 
+  async createGroup(name: string, members: string[]): Promise<{ id: string; notAdded: string[] }> {
+    const id = `demo-group-${++this.seq}@g.us`;
+    const subject = name.trim();
+    this.chats.unshift({
+      id,
+      account: "whatsapp",
+      name: subject,
+      initials: initialsFor(subject),
+      avatarHue: hueFor(id),
+      lastMessage: "",
+      lastAt: new Date().toISOString(),
+      unread: 0,
+      isGroup: true,
+    });
+    const contacts = await this.listContacts();
+    const nameOf = (m: string) => contacts.find((c) => c.id === m)?.name ?? m;
+    this.groups.set(id, {
+      ...(await this.groupInfo(id)),
+      name: subject,
+      description: undefined,
+      participants: [
+        { id: "me", name: "You", avatarHue: hueFor("me"), initials: "Y", isMe: true, admin: true },
+        ...members.map((m) => ({ id: m, name: nameOf(m), avatarHue: hueFor(m), initials: initialsFor(nameOf(m)), isMe: false, admin: false })),
+      ],
+      members: members.length + 1,
+    });
+    this.emit({ type: "chats-changed" });
+    return { id, notAdded: [] };
+  }
+
   async leaveGroup(id: string): Promise<void> {
     this.update(id, { left: true });
   }

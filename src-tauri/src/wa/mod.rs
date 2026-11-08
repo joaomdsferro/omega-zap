@@ -1671,6 +1671,37 @@ impl WaManager {
         Ok(self.group_info(id))
     }
 
+    /// Makes a group with us as its admin and the people picked in it, and
+    /// lists it at the top. Says who could not be added: their privacy
+    /// settings only let contacts add them, so they need an invite link.
+    pub async fn create_group(&self, name: &str, members: Vec<String>) -> Result<store::CreatedGroupDto, String> {
+        let client = self.connected_client().await?;
+        let name = name.trim();
+        let subject = GroupSubject::new(name).map_err(|e| format!("That name can't be used: {e}"))?;
+        let people: Vec<Jid> = members.iter().map(|m| m.parse::<Jid>()).collect::<Result<_, _>>().map_err(|e| format!("Not a person: {e}"))?;
+        let options = whatsapp_rust::wacore::iq::groups::GroupCreateOptions::builder()
+            .subject(subject.as_str())
+            .participants(people.into_iter().map(whatsapp_rust::wacore::iq::groups::GroupParticipantOptions::new).collect())
+            .build();
+        let groups = client.groups();
+        let mut metadata = groups.create_group(options).await.map_err(|e| format!("The group was not created: {e}"))?.metadata;
+        groups.resolve_participant_addresses(&mut metadata).await;
+        let id = metadata.id.to_non_ad_string();
+        let joined = members_of(&metadata);
+        let not_added = {
+            let mut store = lock(&self.store);
+            store.add_created_group(&id, name);
+            store.set_group_participants(&id, &joined);
+            store.set_group_facts(&id, facts_of(&metadata));
+            let in_it: std::collections::HashSet<String> =
+                joined.iter().flat_map(|m| [Some(&m.id), m.pn.as_ref(), m.lid.as_ref()]).flatten().map(|j| store.canonical(j)).collect();
+            members.iter().filter(|m| !in_it.contains(&store.canonical(m))).map(|m| store.display_name(m)).collect()
+        };
+        self.mark_dirty();
+        self.emit("chats", ());
+        Ok(store::CreatedGroupDto { id, not_added })
+    }
+
     /// Leaves a group. Its chat stays, read-only, until it is deleted.
     pub async fn leave_group(&self, id: &str) -> Result<(), String> {
         let client = self.connected_client().await?;
