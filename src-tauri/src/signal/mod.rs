@@ -196,6 +196,9 @@ pub struct SignalManager {
     next_request: AtomicU64,
     /// Commands the bridge has yet to answer. Only some answers carry a value.
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Option<String>, String>>>>,
+    /// Receipts for messages of ours not stored yet: a group send goes to
+    /// each member in turn, and the first can answer before it is done.
+    early_receipts: Mutex<HashMap<String, Delivery>>,
     /// Read receipts for chats read while Signal was offline, as (messages,
     /// quiet). Sent once it connects, or the phone and the senders never learn.
     unsent_reads: Mutex<Vec<(Vec<serde_json::Value>, bool)>>,
@@ -331,6 +334,7 @@ impl SignalManager {
             avatars_running: AtomicBool::new(false),
             next_request: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            early_receipts: Mutex::new(HashMap::new()),
             unsent_reads: Mutex::new(Vec::new()),
             notes_checked_ms: AtomicI64::new(0),
             notes_running: AtomicBool::new(false),
@@ -1388,9 +1392,17 @@ impl SignalManager {
                 expires_at_ms: None,
             },
         };
-        let dto = lock(&self.store)
+        let mut store = lock(&self.store);
+        let mut dto = store
             .ingest(incoming, false)
             .ok_or("The message was sent but could not be shown.")?;
+        let id = ts.to_string();
+        if let Some(delivery) = lock(&self.early_receipts).remove(&id)
+            && let Some(updated) = store.apply_receipt(chat_id, &[id], delivery, None).pop()
+        {
+            dto = updated;
+        }
+        drop(store);
         self.expiry.notify_one();
         self.mark_dirty();
         Ok(dto)
@@ -1756,7 +1768,22 @@ impl SignalManager {
                 }
             }),
             BridgeEvent::Receipt { ids, delivery } => {
-                let changed = lock(&self.store).apply_receipt_anywhere(&ids, delivery);
+                let changed = {
+                    let store = lock(&self.store);
+                    let unknown: Vec<&String> = ids.iter().filter(|id| store.chat_of(id).is_none()).collect();
+                    if !unknown.is_empty() {
+                        let mut early = lock(&self.early_receipts);
+                        if early.len() > 500 {
+                            early.clear();
+                        }
+                        for id in unknown {
+                            let kept = early.entry(id.clone()).or_insert(delivery);
+                            *kept = (*kept).max(delivery);
+                        }
+                    }
+                    drop(store);
+                    lock(&self.store).apply_receipt_anywhere(&ids, delivery)
+                };
                 if !changed.is_empty() {
                     for dto in changed {
                         let _ = self.app.emit("signal://message", dto);
