@@ -1103,6 +1103,7 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
           startKey={viewing}
           loadMedia={loadMedia}
           onClose={() => setViewing(null)}
+          onReply={canSend ? setReplyingTo : undefined}
         />
       ) : null}
 

@@ -8,7 +8,7 @@ import { GifVideo, plays, useMediaUrl, useNear } from "./Attachments";
 import type { LoadMedia } from "./Attachments";
 import { Avatar } from "./Avatar";
 import { VideoPlayer } from "./VideoPlayer";
-import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, PlayIcon } from "./Icons";
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, PlayIcon, ReplyIcon } from "./Icons";
 
 /** One photo or video: a message's attachment, or the message itself when it has one picture. */
 export interface ViewerItem {
@@ -25,6 +25,8 @@ interface MediaViewerProps {
   startKey: string;
   loadMedia: LoadMedia;
   onClose: () => void;
+  /** Answers the message the shown photo is in; absent where nothing can be sent. */
+  onReply?: (message: Message) => void;
 }
 
 function itemLabel(item: ViewerItem) {
@@ -81,7 +83,7 @@ function Thumb({ item, loadMedia, current, onPick }: {
 }
 
 /** Full-window photo viewer, as WhatsApp Web opens a photo from the chat. */
-export function MediaViewer({ chat, items, startKey, loadMedia, onClose }: MediaViewerProps) {
+export function MediaViewer({ chat, items, startKey, loadMedia, onClose, onReply }: MediaViewerProps) {
   // Followed by key: more history can load while the viewer is open.
   const [currentId, setCurrentId] = useState(startKey);
   const index = Math.max(0, items.findIndex((item) => item.key === currentId));
@@ -163,6 +165,20 @@ export function MediaViewer({ chat, items, startKey, loadMedia, onClose }: Media
             {formatDayLabel(message.sentAt)} at {formatMessageTime(message.sentAt)}
           </p>
         </div>
+        {onReply && !message.deleted ? (
+          <button
+            type="button"
+            onClick={() => {
+              onReply(message);
+              onClose();
+            }}
+            aria-label="Reply"
+            title="Reply"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-(--icon) hover:bg-(--hover-bg)"
+          >
+            <ReplyIcon size={24} />
+          </button>
+        ) : null}
         <button
           ref={closeButton}
           type="button"
