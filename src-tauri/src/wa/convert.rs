@@ -574,7 +574,30 @@ pub fn history_reactions(chat_id: &str, item: &wa::HistorySyncMsg) -> Vec<(Optio
 }
 
 /// A live (or offline-drained) message from the event stream.
+/// Whether a message is a second copy of one already sent: the HD version of
+/// a photo or video the phone sends after the standard one, or a motion
+/// photo's clip. Kept as its own message, every HD photo showed twice.
+pub fn is_upgrade_copy(message: &wa::Message) -> bool {
+    use wa::message_association::AssociationType as T;
+    let base = message.get_base_message();
+    let child = base.associated_child_message.as_option().and_then(|w| w.message.as_option());
+    [Some(base), child.map(|c| c.get_base_message())].into_iter().flatten().any(|m| {
+        let kind = m
+            .message_context_info
+            .as_option()
+            .and_then(|info| info.message_association.as_option())
+            .and_then(|a| a.association_type);
+        matches!(
+            kind,
+            Some(T::HD_IMAGE_DUAL_UPLOAD | T::HD_VIDEO_DUAL_UPLOAD | T::HEVC_VIDEO_DUAL_UPLOAD | T::MOTION_PHOTO)
+        )
+    })
+}
+
 pub fn live(message: &wa::Message, info: &MessageInfo) -> Option<Incoming> {
+    if is_upgrade_copy(message) {
+        return None;
+    }
     let content = content(message)?;
     let source = &info.source;
 
@@ -617,7 +640,11 @@ pub fn live(message: &wa::Message, info: &MessageInfo) -> Option<Incoming> {
 pub fn history(chat_id: &str, item: &wa::HistorySyncMsg) -> Option<Incoming> {
     let web = item.message.as_option()?;
     let key = web.key.as_option()?;
-    let mut content = content(web.message.as_option()?)?;
+    let message = web.message.as_option()?;
+    if is_upgrade_copy(message) {
+        return None;
+    }
+    let mut content = content(message)?;
     if let Some(poll) = content.poll.as_mut().filter(|p| p.secret.is_none()) {
         poll.secret = encoded(&web.message_secret);
     }
@@ -665,6 +692,31 @@ pub fn history(chat_id: &str, item: &wa::HistorySyncMsg) -> Option<Incoming> {
 #[cfg(test)]
 mod card_tests {
     use super::*;
+
+    fn photo(association: Option<wa::message_association::AssociationType>) -> wa::Message {
+        let mut info = wa::MessageContextInfo::default();
+        if let Some(kind) = association {
+            let mut link = wa::MessageAssociation::default();
+            link.association_type = Some(kind);
+            info.message_association = MessageField::some(link);
+        }
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some(Default::default());
+        inner.message_context_info = MessageField::some(info);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut outer = wa::Message::default();
+        outer.associated_child_message = MessageField::some(wrapper);
+        outer
+    }
+
+    #[test]
+    fn hd_copies_are_not_new_messages() {
+        use wa::message_association::AssociationType as T;
+        assert!(is_upgrade_copy(&photo(Some(T::HD_IMAGE_DUAL_UPLOAD))));
+        assert!(!is_upgrade_copy(&photo(Some(T::MEDIA_ALBUM))));
+        assert!(!is_upgrade_copy(&photo(None)));
+    }
 
     #[test]
     fn vcards_give_names_and_numbers() {
