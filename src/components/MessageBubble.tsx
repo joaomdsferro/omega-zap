@@ -739,7 +739,7 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
           ) : (
             <>
               <p className={["px-0.5 wrap-break-word whitespace-pre-wrap", cut ? "read-more-fade" : ""].join(" ")}>
-                <Formatted text={(cut ? shortText : message.text) ?? ""} onLink={openLink} highlight={highlight} mentions={message.mentions} onMention={onOpenPerson} />
+                <Formatted text={(cut ? shortText : message.text) ?? ""} onLink={openLink} highlight={highlight} mentions={message.mentions} onMention={onOpenPerson} links={message.textLinks} />
                 {shortText === undefined ? metaSpacer : null}
               </p>
               {shortText !== undefined ? (

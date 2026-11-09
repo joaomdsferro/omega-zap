@@ -1635,6 +1635,7 @@ impl SignalManager {
                     timer: None,
                     sticker_pack: None,
                     hd: false,
+                    text_links: Vec::new(),
                 };
                 let id = if from_me { ts.to_string() } else { self.message_id(&sender, ts) };
                 let incoming = Incoming {

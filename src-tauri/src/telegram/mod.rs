@@ -28,7 +28,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::account::{AccountState, AccountStatus, Me, lock, render_qr, secure_dir};
 use crate::store::{
     ChatStore, ChatSummary, ContactDto, Content, ConversationMeta, Deletion, Delivery, History, Incoming, ListDto, MessageDto, MsgKind,
-    OWN_AVATAR, ReplyRef, StarredDto, StoredMessage, avatar_file, now_ms,
+    OWN_AVATAR, ReplyRef, StarredDto, StoredMessage, TextLink, avatar_file, now_ms,
 };
 use session::TgSession;
 
@@ -705,6 +705,7 @@ impl TgManager {
             Some(media) => Content::media(MsgKind::Media, media_label(&media), text),
             None => Content::text(text?, None),
         };
+        content.text_links = text_links(message);
         if let Some(reply) = message.reply_to_message_id() {
             let id = reply.to_string();
             let quoted = lock(&self.store).quote_source(&chat, &id);
@@ -1192,6 +1193,23 @@ fn photo_id(peer: &Peer) -> Option<i64> {
 }
 
 /// What a message's attachment is called in the chat until it can be shown.
+/// The words of a message that link somewhere else, which Telegram sends
+/// beside the text rather than in it.
+fn text_links(message: &Message) -> Vec<TextLink> {
+    let Some(entities) = message.fmt_entities() else { return Vec::new() };
+    entities
+        .iter()
+        .filter_map(|entity| match entity {
+            tl::enums::MessageEntity::TextUrl(link) => Some(TextLink {
+                start: u32::try_from(link.offset).ok()?,
+                length: u32::try_from(link.length).ok().filter(|l| *l > 0)?,
+                url: link.url.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 fn media_label(media: &grammers_client::media::Media) -> String {
     use grammers_client::media::Media as M;
     match media {

@@ -299,6 +299,19 @@ pub struct Content {
     /// standard one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hd: bool,
+    /// Words in the text that link somewhere else (Telegram's text links).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_links: Vec<TextLink>,
+}
+
+/// Part of a message's text that opens `url`, as Telegram's text links do.
+/// `start` and `length` count UTF-16 units, as Telegram and the UI do.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TextLink {
+    pub start: u32,
+    pub length: u32,
+    pub url: String,
 }
 
 /// What search looks at in a message: its text and, for a file, its name.
@@ -381,6 +394,7 @@ impl Content {
             timer: None,
             sticker_pack: None,
             hd: false,
+            text_links: Vec::new(),
         }
     }
 
@@ -404,6 +418,7 @@ impl Content {
             timer: None,
             sticker_pack: None,
             hd: false,
+            text_links: Vec::new(),
         }
     }
 
@@ -791,6 +806,9 @@ pub struct MessageDto {
     pub forwarded: u32,
     /// The people `text` mentions, as written there ("@Name").
     pub mentions: Vec<MentionDto>,
+    /// Words in `text` that link somewhere else.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub text_links: Vec<TextLink>,
     pub reactions: Vec<ReactionDto>,
     pub starred: bool,
     /// Taken back by its sender: only a placeholder is left.
@@ -3347,9 +3365,16 @@ impl ChatStore {
             _ => (None, None),
         };
         let photo = m.content.wa_media.as_ref().filter(|r| r.kind.is_none());
+        let mut text_links = Vec::new();
         let (text, mentions) = match &m.content.text {
             Some(text) => {
-                let (text, mut names) = self.with_mentions(text);
+                let (named, mut names) = self.with_mentions(text);
+                // Names swapped in move what follows, so the links' places
+                // only hold for the text as it came.
+                if named == *text {
+                    text_links = m.content.text_links.clone();
+                }
+                let text = named;
                 // Everyone, which opens no one's contact info.
                 if m.content.mentions_all && text.contains(EVERYONE) {
                     names.push(MentionDto { text: EVERYONE.into(), id: String::new() });
@@ -3372,6 +3397,7 @@ impl ChatStore {
                 .flatten(),
             text,
             mentions,
+            text_links,
             image_label,
             media_label,
             voice_seconds: m.content.voice_seconds,

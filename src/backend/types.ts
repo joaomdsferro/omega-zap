@@ -112,6 +112,8 @@ export interface Message {
   replyTo?: ReplyQuote;
   /** People `text` mentions, written there as "@Name". */
   mentions?: Mention[];
+  /** Words in `text` that link somewhere else (Telegram's text links). */
+  textLinks?: TextLink[];
   /** Who sent it, when it is someone else. */
   authorId?: string;
   status?: DeliveryStatus;
@@ -200,6 +202,13 @@ export interface CustomList {
 }
 
 /** Someone a new chat can be started with. */
+/** Part of a message's text that opens `url`; `start` and `length` in UTF-16 units. */
+export interface TextLink {
+  start: number;
+  length: number;
+  url: string;
+}
+
 export interface Mention {
   /** "@Name", as it appears in the text. */
   text: string;

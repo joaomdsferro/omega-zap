@@ -1,5 +1,5 @@
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
-import type { Mention } from "../backend/types";
+import type { Mention, TextLink } from "../backend/types";
 import { emojiImage, withEmoji } from "./emoji";
 import { findLinks } from "./links";
 import { ranges } from "./search";
@@ -23,25 +23,35 @@ export interface Run {
   /** Where it starts in the text, in UTF-16 units. */
   start: number;
   styles: number;
+  /** Where a link goes, when its words are not the address itself. */
+  href?: string;
 }
 
 const MARKS: Record<string, number> = { "*": BOLD, _: ITALIC, "~": STRIKE, "`": CODE };
 const WORD = /[\p{L}\p{N}]/u;
 const SPACE = /\s/;
 
-/** Splits text into runs, every character in exactly one, in order. */
-export function tokenize(text: string): Run[] {
-  const urls = findLinks(text).map((l) => [l.index, l.index + l.text.length] as const);
+/** Splits text into runs, every character in exactly one, in order. `links` are words that link elsewhere. */
+export function tokenize(text: string, links: TextLink[] = []): Run[] {
+  const named = links
+    .filter((l) => /^https?:\/\//i.test(l.url) && l.start >= 0 && l.length > 0 && l.start < text.length)
+    .map((l) => [l.start, Math.min(text.length, l.start + l.length), l.url] as const)
+    .sort((a, b) => a[0] - b[0])
+    .filter((l, i, all) => i === 0 || l[0] >= all[i - 1][1]);
+  const found = findLinks(text)
+    .map((l) => [l.index, l.index + l.text.length, undefined] as const)
+    .filter(([start, end]) => !named.some(([s, e]) => start < e && end > s));
+  const urls: (readonly [number, number, string | undefined])[] = [...named, ...found];
   const runs: Run[] = [];
 
-  function push(kind: Run["kind"], start: number, end: number, styles: number) {
+  function push(kind: Run["kind"], start: number, end: number, styles: number, href?: string) {
     if (end <= start) return;
     const last = runs[runs.length - 1];
     if (kind === "text" && last?.kind === "text" && last.styles === styles && last.start + last.text.length === start) {
       last.text += text.slice(start, end);
       return;
     }
-    runs.push({ kind, text: text.slice(start, end), start, styles });
+    runs.push(href ? { kind, text: text.slice(start, end), start, styles, href } : { kind, text: text.slice(start, end), start, styles });
   }
 
   const inUrl = (at: number) => urls.some(([start, end]) => at >= start && at < end);
@@ -72,7 +82,7 @@ export function tokenize(text: string): Run[] {
       const url = urls.find(([start]) => start === at);
       if (url && url[1] <= to) {
         push("text", plain, at, styles);
-        push("link", at, url[1], styles);
+        push("link", at, url[1], styles, url[2]);
         at = plain = url[1];
         continue;
       }
@@ -177,15 +187,16 @@ function drawRun(
   if (run.kind === "marker") return null;
   const className = styleClass(run.styles);
   if (run.kind === "link") {
-    const href = /^https?:\/\//i.test(run.text) ? run.text : `https://${run.text}`;
+    const href = run.href ?? (/^https?:\/\//i.test(run.text) ? run.text : `https://${run.text}`);
     return (
       <a
         key={key}
         href={href}
         target="_blank"
         rel="noreferrer"
+        title={run.href}
         onClick={onLink ? (event) => onLink(event, href) : undefined}
-        className={`break-all text-(--accent) underline ${className}`}
+        className={`${run.href ? "" : "break-all "}text-(--accent) underline ${className}`}
       >
         {run.text}
       </a>
@@ -265,6 +276,7 @@ export function Formatted({
   highlight,
   mentions,
   onMention,
+  links,
 }: {
   text: string;
   emojiSize?: number;
@@ -275,11 +287,13 @@ export function Formatted({
   mentions?: Mention[];
   /** Opens a mentioned person's contact info. */
   onMention?: (id: string) => void;
+  /** Words that link somewhere else. */
+  links?: TextLink[];
 }) {
   const parts: ReactNode[] = [];
   let key = 0;
   let previousPlain = false;
-  const all = lines(tokenize(text));
+  const all = lines(tokenize(text, links));
   // Consecutive quote lines share one bar.
   let quote: ReactNode[] | null = null;
   const endQuote = () => {
