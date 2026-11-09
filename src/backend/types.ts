@@ -114,6 +114,12 @@ export interface Message {
   mentions?: Mention[];
   /** Words in `text` that link somewhere else (Telegram's text links). */
   textLinks?: TextLink[];
+  /**
+   * A message of ours still in this app's outbox: "sending" while it waits
+   * its turn or goes, "failed" when the network refused it. It has a local
+   * id until it is sent, so nothing else can be done to it before then.
+   */
+  outbox?: "sending" | "failed";
   /** Who sent it, when it is someone else. */
   authorId?: string;
   status?: DeliveryStatus;

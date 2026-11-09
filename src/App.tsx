@@ -15,7 +15,7 @@ import {
   type MemberChange,
   type Mention,
   type Message,
-  type OutgoingLink,
+  type LinkPreview,
   type OutgoingMedia,
   type PrivacyCategory,
   type RequestAnswer,
@@ -60,6 +60,7 @@ import {
   useSidebarWidth,
 } from "./settings/settings";
 import { useZoom } from "./settings/useZoom";
+import { outgoingLink } from "./lib/outgoing";
 
 const RAIL_WIDTH = 64;
 /** How long a chat stays pointed out after its notification was clicked. */
@@ -73,6 +74,42 @@ function upsert(messages: Message[], message: Message): Message[] {
   const next = [...messages];
   next[index] = message;
   return next;
+}
+
+/**
+ * The chat's messages with ours still in the outbox placed by when they
+ * were written. One the network already echoed back (same text, written
+ * since) is left out, so it never shows twice while its send returns.
+ */
+function withOutbox(messages: Message[], outbox: Message[] | undefined): Message[] {
+  if (!outbox?.length) return messages;
+  const echoed = new Set<string>();
+  const waiting = outbox.filter((local) => {
+    const at = Date.parse(local.sentAt) - 2_000;
+    const real = messages.find((m) => m.fromMe && !m.outbox && !echoed.has(m.id) && m.text === local.text && Date.parse(m.sentAt) >= at);
+    if (real && local.outbox === "sending") {
+      echoed.add(real.id);
+      return false;
+    }
+    return true;
+  });
+  const out = [...messages];
+  for (const local of waiting) {
+    let at = out.length;
+    while (at > 0 && Date.parse(out[at - 1].sentAt) > Date.parse(local.sentAt)) at--;
+    out.splice(at, 0, local);
+  }
+  return out;
+}
+
+/** What a message in the outbox needs to be sent again. */
+interface OutboxJob {
+  backend: ChatBackend;
+  chatId: string;
+  text: string;
+  replyTo?: string;
+  link?: LinkPreview;
+  mentions?: Mention[];
 }
 
 /** Logs, while developing, how long opening a chat took until its messages were on screen. */
@@ -283,6 +320,14 @@ function Shell() {
   const [chatsBy, setChatsBy] = useState<Map<ChatBackend, Chat[]>>(new Map());
   const [selected, setSelected] = useState<{ account: AccountId; id: string } | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  /**
+   * Our texts on their way, by `account:id`: they show at once, with a
+   * clock, and are sent one after another in the order they were written.
+   */
+  const [outbox, setOutbox] = useState<Map<string, Message[]>>(new Map());
+  const outboxJobs = useRef(new Map<string, OutboxJob>());
+  /** Each chat's sends, chained so they leave in order. */
+  const sendQueues = useRef(new Map<string, Promise<unknown>>());
   /** Counts older messages arriving from the phone for the open chat. */
   const [historyTick, setHistoryTick] = useState(0);
   const [pinsTick, setPinsTick] = useState(0);
@@ -643,6 +688,12 @@ function Shell() {
 
   const clearFocus = useCallback(() => setFocusMessage(null), []);
 
+  // Ours still on their way show in the open chat with the rest.
+  const shownMessages = useMemo(
+    () => withOutbox(messages, selectedKey ? outbox.get(selectedKey) : undefined),
+    [messages, outbox, selectedKey],
+  );
+
   // The chat's history past what was loaded with it, a page at a time.
   const loadOlder = useCallback(
     async (before: string) => {
@@ -661,41 +712,115 @@ function Shell() {
     [selectedBackend, selectedId],
   );
 
-  async function handleSend(text: string, files: File[], replyTo?: string, onFileSent?: () => void, link?: OutgoingLink, mentions?: Mention[]) {
+  /** Runs `job` after everything sent to `key` before it, whether that went or not. */
+  function inOrder<T>(key: string, job: () => Promise<T>): Promise<T> {
+    const next = (sendQueues.current.get(key) ?? Promise.resolve()).then(job, job);
+    sendQueues.current.set(key, next.catch(() => undefined));
+    return next;
+  }
+
+  function setOutboxOf(key: string, change: (list: Message[]) => Message[]) {
+    setOutbox((prev) => {
+      const list = change(prev.get(key) ?? []);
+      const next = new Map(prev);
+      if (list.length) next.set(key, list);
+      else next.delete(key);
+      return next;
+    });
+  }
+
+  /** Sends a text from the outbox, after whatever was written to its chat before it. */
+  function sendFromOutbox(localId: string) {
+    const job = outboxJobs.current.get(localId);
+    if (!job) return;
+    const key = `${job.backend.account}:${job.chatId}`;
+    setOutboxOf(key, (list) => list.map((m) => (m.id === localId ? { ...m, outbox: "sending" } : m)));
+    void inOrder(key, async () => {
+      if (!outboxJobs.current.has(localId)) return;
+      try {
+        const card = job.link ? await outgoingLink(job.link).catch(() => undefined) : undefined;
+        const message = await job.backend.sendText(job.chatId, job.text, job.replyTo, card, undefined, job.mentions);
+        outboxJobs.current.delete(localId);
+        if (messagesOf.current === key) setMessages((prev) => upsert(prev, message));
+        setOutboxOf(key, (list) => list.filter((m) => m.id !== localId));
+      } catch (e) {
+        // It stays, marked, to be sent again or let go: what was written is never lost.
+        setOutboxOf(key, (list) => list.map((m) => (m.id === localId ? { ...m, outbox: "failed" } : m)));
+        setError(String(e));
+      }
+    });
+  }
+
+  /** Lets go of a text that could not be sent. */
+  function discardFromOutbox(message: Message) {
+    const job = outboxJobs.current.get(message.id);
+    if (!job) return;
+    outboxJobs.current.delete(message.id);
+    setOutboxOf(`${job.backend.account}:${job.chatId}`, (list) => list.filter((m) => m.id !== message.id));
+  }
+
+  async function handleSend(text: string, files: File[], replyTo?: string, onFileSent?: () => void, link?: LinkPreview, mentions?: Mention[]) {
     const backend = selectedBackend;
     const chatId = selectedId;
     if (!backend || !chatId) return;
-    try {
-      if (!files.length || !backend.sendFile) {
-        const message = await backend.sendText(chatId, text, replyTo, link, undefined, mentions);
-        setMessages((prev) => upsert(prev, message));
-        return;
-      }
-      // The text goes under the first file, like a caption on the phone; the
-      // reply quotes from that one too. WhatsApp's audio has no caption, so
-      // there it is sent as a message of its own.
-      const captionless = isWhatsApp(backend.account) && files[0].type.startsWith("audio/");
-      for (const [index, file] of files.entries()) {
-        const first = index === 0;
-        const message = await backend.sendFile(
-          chatId,
-          file,
-          first && !captionless ? text || undefined : undefined,
-          first ? replyTo : undefined,
-          undefined,
-          mentions,
-        );
-        setMessages((prev) => upsert(prev, message));
-        onFileSent?.();
-      }
-      if (captionless && text) {
-        const message = await backend.sendText(chatId, text, undefined, undefined, undefined, mentions);
-        setMessages((prev) => upsert(prev, message));
-      }
-    } catch (e) {
-      setError(String(e));
-      throw e;
+    const key = `${backend.account}:${chatId}`;
+    if (!files.length || !backend.sendFile) {
+      // A text shows at once and the box is free for the next one; it goes
+      // in its turn.
+      const quoted = replyTo ? messages.find((m) => m.id === replyTo) : undefined;
+      const local: Message = {
+        id: `outbox-${crypto.randomUUID()}`,
+        chatId,
+        kind: "text",
+        sentAt: new Date().toISOString(),
+        fromMe: true,
+        text,
+        mentions,
+        linkPreview: link,
+        replyTo: quoted
+          ? {
+              author: quoted.fromMe ? "You" : (quoted.author ?? ""),
+              fromMe: quoted.fromMe,
+              id: quoted.id,
+              text: quoted.text ?? quoted.mediaLabel ?? quoted.imageLabel ?? "Message",
+            }
+          : undefined,
+        outbox: "sending",
+      };
+      outboxJobs.current.set(local.id, { backend, chatId, text, replyTo, link, mentions });
+      setOutboxOf(key, (list) => [...list, local]);
+      sendFromOutbox(local.id);
+      return;
     }
+    // Files keep their place in the chat's order too.
+    await inOrder(key, async () => {
+      try {
+        // The text goes under the first file, like a caption on the phone; the
+        // reply quotes from that one too. WhatsApp's audio has no caption, so
+        // there it is sent as a message of its own.
+        const captionless = isWhatsApp(backend.account) && files[0].type.startsWith("audio/");
+        for (const [index, file] of files.entries()) {
+          const first = index === 0;
+          const message = await backend.sendFile!(
+            chatId,
+            file,
+            first && !captionless ? text || undefined : undefined,
+            first ? replyTo : undefined,
+            undefined,
+            mentions,
+          );
+          if (messagesOf.current === key) setMessages((prev) => upsert(prev, message));
+          onFileSent?.();
+        }
+        if (captionless && text) {
+          const message = await backend.sendText(chatId, text, undefined, undefined, undefined, mentions);
+          if (messagesOf.current === key) setMessages((prev) => upsert(prev, message));
+        }
+      } catch (e) {
+        setError(String(e));
+        throw e;
+      }
+    });
   }
 
   const microphones = useMemo(() => real.whatsapp.voice?.microphones.bind(real.whatsapp.voice), [real]);
@@ -1408,12 +1533,14 @@ function Shell() {
     main = (
       <ChatView
         chat={selectedChat}
-        messages={messages}
+        messages={shownMessages}
         subtitle={subtitleFor(selectedChat)}
         showAccount={showAccount}
         canSend={canSend}
         cannotSendReason={`Waiting for ${ACCOUNTS[selectedChat.account].label} to connect…`}
         onSend={handleSend}
+        onRetry={(message) => sendFromOutbox(message.id)}
+        onDiscard={discardFromOutbox}
         canAttach={Boolean(selectedBackend?.sendFile)}
         onSendMedia={sendMedia}
         stickers={selectedBackend?.stickers}

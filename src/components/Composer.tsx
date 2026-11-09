@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { isWhatsApp, type AccountId } from "../accounts/accounts";
-import type { GroupMember, LinkPreview, Mention, OutgoingLink, OutgoingMedia, ReplyQuote, StickerShelf, TypingState, VoiceRecorder } from "../backend";
+import type { GroupMember, LinkPreview, Mention, OutgoingMedia, ReplyQuote, StickerShelf, TypingState, VoiceRecorder } from "../backend";
 import { Emoji } from "../lib/emoji";
 import { emojiForShortcode, emoticonAtEnd, searchEmoji } from "../lib/emojiSearch";
 import { SHORTCUTS, matches } from "../lib/shortcuts";
 import { formatFileSize, formatVoiceDuration } from "../lib/format";
 import { URL_PATTERN, fetchLinkPreview } from "../lib/links";
 import { EVERYONE, FormattedLine, mentionSpans } from "../lib/markup";
-import { outgoingLink } from "../lib/outgoing";
 import { useSettings } from "../settings/settings";
 import { CloseIcon, FileIcon, MicIcon, PauseIcon, PlayIcon, PlusIcon, SendIcon, SmileIcon, TrashIcon } from "./Icons";
 import { Avatar } from "./Avatar";
@@ -27,7 +26,7 @@ interface ComposerProps {
    * Sends the text, or the files with the text as their caption; a text with
    * a link can carry its card, and `mentions` are the people picked with "@".
    */
-  onSend: (text: string, files: File[], link?: OutgoingLink, mentions?: Mention[]) => Promise<void>;
+  onSend: (text: string, files: File[], link?: LinkPreview, mentions?: Mention[]) => Promise<void>;
   /** The people "@" can mention, in a group; absent elsewhere. */
   loadMembers?: () => Promise<GroupMember[]>;
   /** Files waiting to be sent. */
@@ -549,7 +548,10 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
   const { settings } = useSettings();
   const [text, setText] = useState("");
   const [caret, setCaret] = useState(0);
+  // Files on their way; texts never hold the box.
   const [sending, setSending] = useState(false);
+  // The text as of the last keystroke, ahead of the render that follows.
+  const textNow = useRef(text);
   const [emojiOpen, setEmojiOpen] = useState(false);
   // Recording a voice message, which puts its bar in place of the text box.
   const [recording, setRecording] = useState(false);
@@ -689,21 +691,35 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
   const linkCard = typed.url && typed.url !== hiddenLink && (typed.loading || typed.preview) ? typed : null;
 
   async function submit() {
-    const value = text.trim();
-    if ((!value && !files.length) || disabled || sending) return;
-    setSending(true);
+    const value = textNow.current.trim();
+    // While files go, Enter sends the text on its own, after them.
+    const withFiles = files.length > 0 && !sending;
+    if ((!value && !withFiles) || disabled) return;
     typing.stop();
+    const preview = !withFiles && linkCard?.preview ? linkCard.preview : undefined;
+    const spans = mentionSpans(value, picked.map((m) => m.text));
+    const mentions = picked.filter((m) => spans.some((s) => s.text === m.text));
+    // The box empties at once, so the next message can be typed while this
+    // one goes: a fast typer's Enter is never lost or held up.
+    input.current?.setText("");
+    setPicked([]);
+    setHiddenLink(null);
+    requestAnimationFrame(() => input.current?.focus());
+    if (!withFiles) {
+      // It shows in the chat right away and is sent in its turn; a failure
+      // stays there with Retry.
+      await onSend(value, [], preview, mentions.length ? mentions : undefined).catch(() => undefined);
+      return;
+    }
+    setSending(true);
     try {
-      const card = !files.length && linkCard?.preview ? await outgoingLink(linkCard.preview) : undefined;
-      const spans = mentionSpans(value, picked.map((m) => m.text));
-      const mentions = picked.filter((m) => spans.some((s) => s.text === m.text));
-      await onSend(value, files, card, mentions.length ? mentions : undefined);
-      input.current?.setText("");
-      setPicked([]);
-      setHiddenLink(null);
+      await onSend(value, files, undefined, mentions.length ? mentions : undefined);
+    } catch {
+      // The files that did not go stay in the tray; their caption comes back
+      // to the box, unless something new was typed there since.
+      if (value && !textNow.current.trim()) input.current?.setText(value);
     } finally {
       setSending(false);
-      requestAnimationFrame(() => input.current?.focus());
     }
   }
 
@@ -957,6 +973,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
           mentions={picked.map((m) => m.text)}
           onChange={(value, at) => {
             typing.typed(value.trim().length > 0);
+            textNow.current = value;
             setText(value);
             setCaret(at);
             setDismissed(null);
@@ -975,11 +992,11 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
         {canSubmit ? (
           <button
             type="submit"
-            disabled={disabled || sending}
+            disabled={disabled || (sending && !hasText)}
             className="mb-0.75 ml-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-(--icon) transition-colors hover:text-(--accent) disabled:opacity-50"
-            aria-label={sending ? "Sending" : "Send"}
+            aria-label={sending && !hasText ? "Sending" : "Send"}
           >
-            {sending ? <Spinner size={20} /> : <SendIcon size={24} />}
+            {sending && !hasText ? <Spinner size={20} /> : <SendIcon size={24} />}
           </button>
         ) : (
           <button

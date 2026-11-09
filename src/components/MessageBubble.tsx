@@ -18,10 +18,12 @@ import { SenderAvatar } from "./Avatar";
 import {
   BlockedIcon,
   ChevronDownIcon,
+  ClockIcon,
   CopyIcon,
   EditIcon,
   FileIcon,
   ForwardIcon,
+  InfoIcon,
   PersonIcon,
   PinIcon,
   MoreIcon,
@@ -89,6 +91,8 @@ interface MessageBubbleProps {
   onSelect?: (message: Message) => void;
   /** Further actions for the message's menu, such as a sticker's. */
   moreActions?: (message: Message) => MenuEntry[];
+  /** Sends again a text of ours that could not be sent. */
+  onRetry?: (message: Message) => void;
 }
 
 /** The point on the first bubble of a run; also drawn in the appearance preview. */
@@ -195,7 +199,14 @@ function Meta({ message, account, pinned }: { message: Message; account: Account
       {message.starred ? <StarIcon size={11} filled aria-label="Starred" aria-hidden={false} role="img" /> : null}
       {message.expiresIn ? <TimerRing seconds={message.expiresIn} at={message.expiresAt} /> : null}
       <time dateTime={message.sentAt}>{formatMessageTime(message.sentAt)}</time>
-      {message.fromMe && message.status ? (
+      {message.outbox === "sending" ? (
+        <ClockIcon size={13} strokeWidth={2.2} role="img" aria-hidden={false} aria-label="Sending" />
+      ) : message.outbox === "failed" ? (
+        <span className="flex items-center gap-0.5 font-medium text-(--danger)">
+          <InfoIcon size={13} strokeWidth={2.4} aria-hidden />
+          Not sent
+        </span>
+      ) : message.fromMe && message.status ? (
         <>
           <span className="text-[10px] opacity-80" aria-hidden>
             {STATUS_LABEL[message.status]}
@@ -361,7 +372,7 @@ const LONG_PRESS_MS = 450;
 /** WhatsApp's forwarding score from which a message counts as forwarded many times. */
 const FORWARDED_MANY = 5;
 
-export const MessageBubble = memo(function MessageBubble({ message, account, showAuthor, sender, tail, loadMedia, openMedia, loadLinkThumbnail, onOpenPhoto, onReact, onStar, onReply, onForward, onDelete, onJumpTo, onOpenPerson, flash, highlight, pinned, onEdit, onPin, onSelect, onVote, onAddPack, onMessageContact, moreActions }: MessageBubbleProps) {
+export const MessageBubble = memo(function MessageBubble({ message, account, showAuthor, sender, tail, loadMedia, openMedia, loadLinkThumbnail, onOpenPhoto, onReact, onStar, onReply, onForward, onDelete, onJumpTo, onOpenPerson, flash, highlight, pinned, onEdit, onPin, onSelect, onVote, onAddPack, onMessageContact, moreActions, onRetry }: MessageBubbleProps) {
   const { settings } = useSettings();
   const [picking, setPicking] = useState(false);
   // The reactions' details, opened from their pill.
@@ -837,6 +848,28 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
               react(message, emoji);
             }}
           />
+        ) : null}
+
+        {message.outbox === "failed" && onRetry ? (
+          // Kept, with what was written, until it is sent or let go.
+          <div className="mt-1.5 flex items-center justify-end gap-1 border-t border-(--bubble-meta)/25 pt-1">
+            {onDelete ? (
+              <button
+                type="button"
+                onClick={() => onDelete(message)}
+                className="rounded px-2 py-1 text-[13px] text-(--text-secondary) hover:bg-(--bubble-meta)/15"
+              >
+                Delete
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => onRetry(message)}
+              className="rounded px-2 py-1 text-[13px] font-medium text-(--accent) hover:bg-(--bubble-meta)/15"
+            >
+              Retry
+            </button>
+          </div>
         ) : null}
       </div>
 

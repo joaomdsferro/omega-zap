@@ -1,5 +1,5 @@
 import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Chat, Contact, GroupInfo as Group, GroupMember, MemberChange, Mention, Message, OutgoingLink, OutgoingMedia, Person, PersonDetails, PinNote, Pins, StarredMessage, StickerLibrary, StickerShelf, TypingState, RequestAnswer, VoiceRecorder } from "../backend";
+import type { Chat, Contact, GroupInfo as Group, GroupMember, MemberChange, Mention, Message, LinkPreview, OutgoingMedia, Person, PersonDetails, PinNote, Pins, StarredMessage, StickerLibrary, StickerShelf, TypingState, RequestAnswer, VoiceRecorder } from "../backend";
 import { ContactInfo } from "./ContactInfo";
 import { GroupInfo } from "./GroupInfo";
 import { authorColor, hueFor, initialsFor } from "../lib/avatar";
@@ -41,7 +41,11 @@ interface ChatViewProps {
   canSend: boolean;
   cannotSendReason?: string;
   /** Sends a text, or files with the text as their caption, quoting the message `replyTo` when given. */
-  onSend: (text: string, files: File[], replyTo?: string, onFileSent?: () => void, link?: OutgoingLink, mentions?: Mention[]) => Promise<void>;
+  onSend: (text: string, files: File[], replyTo?: string, onFileSent?: () => void, link?: LinkPreview, mentions?: Mention[]) => Promise<void>;
+  /** Sends again a text of ours that could not be sent. */
+  onRetry?: (message: Message) => void;
+  /** Lets go of a text of ours that could not be sent. */
+  onDiscard?: (message: Message) => void;
   /** Files can be sent in this chat. */
   canAttach?: boolean;
   /** Sends a sticker or GIF, answering `replyTo`; absent where they can't be sent. */
@@ -127,7 +131,7 @@ interface ChatViewProps {
   pinsTick?: number;
 }
 
-export function ChatView({ chat, messages, subtitle, showAccount, canSend, cannotSendReason, onSend, canAttach, onSendMedia, stickers, voice, onError, loadMedia, openMedia, saveMedia, loadLinkThumbnail, onReact, onStar, onForward, onDelete, onEdit, onVote, onMessageNumber, focusMessageId, onFocused, onLoadOlder, historyTick, searchMessages, completeHistory, loadPerson, loadPersonDetails, onMessagePerson, onOpenChatId, onStarred, onMuteChat, onSetDisappearing, onRespondRequest, onBlock, onClearChat, onDeleteChat, onExitGroup, onEditGroup, onChangeMembers, loadContacts, groupTick, onTyping, loadPinned, onPin, pinsTick, loadGroup, loadGroupDetails }: ChatViewProps) {
+export function ChatView({ chat, messages, subtitle, showAccount, canSend, cannotSendReason, onSend, onRetry, onDiscard, canAttach, onSendMedia, stickers, voice, onError, loadMedia, openMedia, saveMedia, loadLinkThumbnail, onReact, onStar, onForward, onDelete, onEdit, onVote, onMessageNumber, focusMessageId, onFocused, onLoadOlder, historyTick, searchMessages, completeHistory, loadPerson, loadPersonDetails, onMessagePerson, onOpenChatId, onStarred, onMuteChat, onSetDisappearing, onRespondRequest, onBlock, onClearChat, onDeleteChat, onExitGroup, onEditGroup, onChangeMembers, loadContacts, groupTick, onTyping, loadPinned, onPin, pinsTick, loadGroup, loadGroupDetails }: ChatViewProps) {
   const [personId, setPersonId] = useState<string | null>(null);
   const closePerson = useCallback(() => setPersonId(null), []);
   const loadShownPerson = useCallback(() => loadPerson!(personId!), [loadPerson, personId]);
@@ -537,11 +541,19 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
   // A quoted message that is deleted can't be replied to any more.
   const replyTarget = replyingTo && messages.find((m) => m.id === replyingTo.id && !m.deleted);
 
-  async function send(text: string, files: File[], link?: OutgoingLink, mentions?: Mention[]) {
-    // Each file leaves the tray as it is sent, so a failure leaves only the
-    // ones still to send. What is sent shows at the bottom.
+  async function send(text: string, files: File[], link?: LinkPreview, mentions?: Mention[]) {
+    // What is sent shows at the bottom.
     pinned.current = null;
     stickToBottom.current = true;
+    if (!files.length) {
+      // A text leaves at once with its quote; the box is free for the next.
+      const replyTo = replyTarget?.id;
+      setReplyingTo(null);
+      await onSend(text, [], replyTo, undefined, link, mentions);
+      return;
+    }
+    // Each file leaves the tray as it is sent, so a failure leaves only the
+    // ones still to send.
     await onSend(text, files, replyTarget?.id, () => setPending((prev) => prev.slice(1)), link, mentions);
     setReplyingTo(null);
     setPending([]);
@@ -925,23 +937,31 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
                     openMedia={openMedia}
                     loadLinkThumbnail={loadLinkThumbnail}
                     onOpenPhoto={loadMedia ? openPhoto : undefined}
-                    onReact={onReact}
-                    onStar={onStar}
-                    onReply={canSend ? setReplyingTo : undefined}
-                    onForward={forwardOne}
-                    onDelete={deleteOne}
-                    onEdit={onEdit ? setEditing : undefined}
-                    onVote={onVote}
-                    onAddPack={addPack}
-                    onMessageContact={onMessageNumber}
+                    {...(message.outbox
+                      ? {
+                          // Not on the network yet: it can only be sent again or let go.
+                          onRetry: message.outbox === "failed" ? onRetry : undefined,
+                          onDelete: message.outbox === "failed" ? onDiscard : undefined,
+                        }
+                      : {
+                          onReact,
+                          onStar,
+                          onReply: canSend ? setReplyingTo : undefined,
+                          onForward: forwardOne,
+                          onDelete: deleteOne,
+                          onEdit: onEdit ? setEditing : undefined,
+                          onVote,
+                          onAddPack: addPack,
+                          onMessageContact: onMessageNumber,
+                          onPin: togglePin,
+                          onSelect: startSelecting,
+                          moreActions: messageActions,
+                        })}
                     onJumpTo={setJumpTo}
                     onOpenPerson={loadPerson ? setPersonId : undefined}
                     flash={flashed === message.id}
                     highlight={searchHits.has(message.id) ? searchMarks : undefined}
                     pinned={pinnedIds.has(message.id)}
-                    onPin={togglePin}
-                    onSelect={startSelecting}
-                    moreActions={messageActions}
                   />,
                   message.fromMe,
                 );
@@ -1181,7 +1201,7 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
         onEditLast={
           onEdit
             ? () => {
-                const last = [...messages].reverse().find((m) => m.fromMe && !m.deleted);
+                const last = [...messages].reverse().find((m) => m.fromMe && !m.deleted && !m.outbox);
                 if (last && canEdit(last, chat.account)) setEditing(last);
               }
             : undefined
