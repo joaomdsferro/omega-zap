@@ -1634,6 +1634,7 @@ impl SignalManager {
                     mentions_all: false,
                     timer: None,
                     sticker_pack: None,
+                    hd: false,
                 };
                 let id = if from_me { ts.to_string() } else { self.message_id(&sender, ts) };
                 let incoming = Incoming {

@@ -2403,7 +2403,11 @@ impl WaManager {
                     let target = convert::revoke(&m.message)
                         .or_else(|| convert::reaction(&m.message).map(|(target, _)| target))
                         .or_else(|| convert::edit(&m.message, 0).map(|edit| edit.target))
-                        .or_else(|| convert::poll_vote(&m.message, 0).map(|vote| vote.target));
+                        .or_else(|| convert::poll_vote(&m.message, 0).map(|vote| vote.target))
+                        .or_else(|| match convert::second_copy(&m.message) {
+                            Some(convert::SecondCopy::Hd { parent, .. }) => Some(parent),
+                            _ => None,
+                        });
                     if let Some(target) = target {
                         self.recall(&m.info.source.chat.to_non_ad_string(), &target);
                     }
@@ -2432,6 +2436,13 @@ impl WaManager {
                                 store.learn_mapping(&sender, &alt.to_non_ad_string());
                             }
                             votes.push((m.info.source.chat.to_non_ad_string(), sender, vote));
+                            continue;
+                        }
+                        if let Some(copy) = convert::second_copy(&m.message) {
+                            if let convert::SecondCopy::Hd { parent, file } = copy {
+                                let chat = m.info.source.chat.to_non_ad_string();
+                                dtos.extend(store.upgrade_to_hd(&chat, &parent, file));
+                            }
                             continue;
                         }
                         if convert::is_sealed_edit(&m.message) {
@@ -2734,6 +2745,11 @@ impl WaManager {
                 edits.extend(convert::history_edit(&c.id, item));
                 for pin in convert::history_pins(&c.id, item) {
                     store.set_message_pin(&c.id, &pin.target, pin.at_ms, pin.until_ms, pin.by.as_deref());
+                }
+                if let Some(convert::SecondCopy::Hd { parent, file }) =
+                    item.message.as_option().and_then(|web| web.message.as_option()).and_then(convert::second_copy)
+                {
+                    store.upgrade_to_hd(&c.id, &parent, file);
                 }
                 if let Some(incoming) = convert::history(&c.id, item) {
                     let id = incoming.message.id.clone();

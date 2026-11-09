@@ -129,6 +129,15 @@ export function useNear(el: RefObject<Element | null>, margin = "600px 0px") {
  * app's own `media://` scheme: it is streamed where the app serves files over
  * http, and otherwise read into memory for a `blob:` URL.
  */
+/** Marks a photo or video sent in HD, in its bottom-left corner as WhatsApp does. */
+export function HdBadge() {
+  return (
+    <span className="pointer-events-none absolute bottom-1.5 left-1.5 rounded bg-black/50 px-1.5 text-[11px] font-semibold text-white">
+      HD
+    </span>
+  );
+}
+
 export function useMediaUrl(message: Message, index: number, loadMedia: LoadMedia | undefined, wanted: boolean, blob = false) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -153,7 +162,8 @@ export function useMediaUrl(message: Message, index: number, loadMedia: LoadMedi
       alive = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [message.id, index, loadMedia, wanted, blob]);
+    // An HD copy that comes later swaps the file.
+  }, [message.id, message.hd, index, loadMedia, wanted, blob]);
   return loadMedia ? url : "failed";
 }
 
@@ -280,6 +290,7 @@ function Tile({ message, index, attachment, loadMedia, onOpen, single, more }: T
               <PlayIcon size={28} />
             </span>
           ) : null}
+          {isVideo && message.hd ? <HdBadge /> : null}
           {attachment.kind === "gif" ? (
             <span className="absolute bottom-1.5 left-1.5 rounded bg-black/50 px-1.5 text-[11px] font-medium text-white">GIF</span>
           ) : null}

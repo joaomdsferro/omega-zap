@@ -124,6 +124,8 @@ export interface Message {
   /** The attachment's size in pixels, when known before it is fetched. */
   mediaWidth?: number;
   mediaHeight?: number;
+  /** The photo or video is the HD version the sender chose (WhatsApp). */
+  hd?: boolean;
   linkPreview?: LinkPreview;
   reactions?: ReactionCount[];
   starred?: boolean;

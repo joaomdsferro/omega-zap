@@ -104,6 +104,7 @@ interface RawMessage {
   attachments: { kind: Attachment["kind"]; mime: string; fileName: string | null; size: number; width: number | null; height: number | null; stickerId?: string }[];
   mediaWidth: number | null;
   mediaHeight: number | null;
+  hd?: boolean;
   forwarded: number;
   linkPreview: { url: string; title: string | null; description: string | null; thumbnail: string | null; hasLarge: boolean } | null;
   reactions: ReactionCount[];
@@ -251,6 +252,7 @@ function toMessage(raw: RawMessage): Message {
       : undefined,
     mediaWidth: raw.mediaWidth ?? undefined,
     mediaHeight: raw.mediaHeight ?? undefined,
+    hd: raw.hd || undefined,
     linkPreview: raw.linkPreview
       ? {
           url: raw.linkPreview.url,

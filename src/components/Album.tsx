@@ -3,7 +3,7 @@ import type { GroupMember, Message } from "../backend";
 import { SenderAvatar } from "./Avatar";
 import { authorColor } from "../lib/avatar";
 import { formatMessageTime } from "../lib/format";
-import type { LoadMedia } from "./Attachments";
+import { HdBadge, type LoadMedia } from "./Attachments";
 
 /** WhatsApp gathers four photos or more; fewer stay as they are. */
 export const ALBUM_MIN = 4;
@@ -107,7 +107,8 @@ function Tile({ message, loadMedia, more, onOpen }: { message: Message; loadMedi
     };
   }, [near, message, loadMedia]);
 
-  const label = more ? `Open photo, and ${more} more` : "Open photo";
+  const photo = message.hd ? "HD photo" : "photo";
+  const label = more ? `Open ${photo}, and ${more} more` : `Open ${photo}`;
   return (
     <button
       ref={box}
@@ -131,6 +132,7 @@ function Tile({ message, loadMedia, more, onOpen }: { message: Message; loadMedi
           {formatMessageTime(message.sentAt)}
         </time>
       )}
+      {message.hd && !more ? <HdBadge /> : null}
     </button>
   );
 }

@@ -574,28 +574,42 @@ pub fn history_reactions(chat_id: &str, item: &wa::HistorySyncMsg) -> Vec<(Optio
 }
 
 /// A live (or offline-drained) message from the event stream.
-/// Whether a message is a second copy of one already sent: the HD version of
-/// a photo or video the phone sends after the standard one, or a motion
-/// photo's clip. Kept as its own message, every HD photo showed twice.
-pub fn is_upgrade_copy(message: &wa::Message) -> bool {
+/// A message that is a second copy of one sent just before it, not a
+/// message of its own.
+#[derive(Debug)]
+pub enum SecondCopy {
+    /// The HD version of a photo or video, which the phone sends after the
+    /// standard one: it takes the place of that message's file.
+    Hd { parent: String, file: CdnRef },
+    /// Another copy with nothing to add here: an HEVC video (the standard
+    /// one plays everywhere) or a motion photo's clip.
+    Skip,
+}
+
+/// What a message is when it is a second copy of another.
+pub fn second_copy(message: &wa::Message) -> Option<SecondCopy> {
     use wa::message_association::AssociationType as T;
     let base = message.get_base_message();
     let child = base.associated_child_message.as_option().and_then(|w| w.message.as_option());
-    [Some(base), child.map(|c| c.get_base_message())].into_iter().flatten().any(|m| {
-        let kind = m
-            .message_context_info
-            .as_option()
-            .and_then(|info| info.message_association.as_option())
-            .and_then(|a| a.association_type);
-        matches!(
-            kind,
-            Some(T::HD_IMAGE_DUAL_UPLOAD | T::HD_VIDEO_DUAL_UPLOAD | T::HEVC_VIDEO_DUAL_UPLOAD | T::MOTION_PHOTO)
-        )
-    })
+    let association = [Some(base), child.map(|c| c.get_base_message())].into_iter().flatten().find_map(|m| {
+        m.message_context_info.as_option().and_then(|info| info.message_association.as_option())
+    })?;
+    match association.association_type? {
+        T::HD_IMAGE_DUAL_UPLOAD | T::HD_VIDEO_DUAL_UPLOAD => {
+            let parent = association.parent_message_key.as_option().and_then(|key| key.id.clone());
+            let file = content(message).and_then(|c| c.wa_media);
+            Some(match (parent, file) {
+                (Some(parent), Some(file)) => SecondCopy::Hd { parent, file },
+                _ => SecondCopy::Skip,
+            })
+        }
+        T::HEVC_VIDEO_DUAL_UPLOAD | T::MOTION_PHOTO => Some(SecondCopy::Skip),
+        _ => None,
+    }
 }
 
 pub fn live(message: &wa::Message, info: &MessageInfo) -> Option<Incoming> {
-    if is_upgrade_copy(message) {
+    if second_copy(message).is_some() {
         return None;
     }
     let content = content(message)?;
@@ -641,7 +655,7 @@ pub fn history(chat_id: &str, item: &wa::HistorySyncMsg) -> Option<Incoming> {
     let web = item.message.as_option()?;
     let key = web.key.as_option()?;
     let message = web.message.as_option()?;
-    if is_upgrade_copy(message) {
+    if second_copy(message).is_some() {
         return None;
     }
     let mut content = content(message)?;
@@ -696,12 +710,20 @@ mod card_tests {
     fn photo(association: Option<wa::message_association::AssociationType>) -> wa::Message {
         let mut info = wa::MessageContextInfo::default();
         if let Some(kind) = association {
+            let mut parent = wa::MessageKey::default();
+            parent.id = Some("SD1".into());
             let mut link = wa::MessageAssociation::default();
             link.association_type = Some(kind);
+            link.parent_message_key = MessageField::some(parent);
             info.message_association = MessageField::some(link);
         }
+        let mut image = wa::message::ImageMessage::default();
+        image.direct_path = Some("/v/hd".into());
+        image.media_key = Some(b"key".to_vec());
+        image.file_sha256 = Some(b"hd".to_vec());
+        image.file_enc_sha256 = Some(b"enc".to_vec());
         let mut inner = wa::Message::default();
-        inner.image_message = MessageField::some(Default::default());
+        inner.image_message = MessageField::some(image);
         inner.message_context_info = MessageField::some(info);
         let mut wrapper = wa::message::FutureProofMessage::default();
         wrapper.message = MessageField::some(inner);
@@ -711,11 +733,18 @@ mod card_tests {
     }
 
     #[test]
-    fn hd_copies_are_not_new_messages() {
+    fn hd_copies_upgrade_the_message_they_follow() {
         use wa::message_association::AssociationType as T;
-        assert!(is_upgrade_copy(&photo(Some(T::HD_IMAGE_DUAL_UPLOAD))));
-        assert!(!is_upgrade_copy(&photo(Some(T::MEDIA_ALBUM))));
-        assert!(!is_upgrade_copy(&photo(None)));
+        match second_copy(&photo(Some(T::HD_IMAGE_DUAL_UPLOAD))) {
+            Some(SecondCopy::Hd { parent, file }) => {
+                assert_eq!(parent, "SD1");
+                assert_eq!(file.sha256, BASE64.encode(b"hd"));
+            }
+            other => panic!("not an HD copy: {other:?}"),
+        }
+        assert!(matches!(second_copy(&photo(Some(T::MOTION_PHOTO))), Some(SecondCopy::Skip)));
+        assert!(second_copy(&photo(Some(T::MEDIA_ALBUM))).is_none());
+        assert!(second_copy(&photo(None)).is_none());
     }
 
     #[test]

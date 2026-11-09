@@ -6,7 +6,7 @@ import { authorColor } from "../lib/avatar";
 import { formatMessageTime, formatVoiceDuration, timerLabel } from "../lib/format";
 import { fetchLinkPreview, findLinks, isPlayable, readyLinkPreview } from "../lib/links";
 import { useSettings } from "../settings/settings";
-import { Attachments } from "./Attachments";
+import { Attachments, HdBadge } from "./Attachments";
 import { Waveform } from "./AudioPlayer";
 import type { LoadMedia } from "./Attachments";
 import { LinkCard, openLink } from "./LinkCard";
@@ -241,7 +241,8 @@ function Photo({ message, loadMedia, onOpen }: Pick<MessageBubbleProps, "message
     return () => {
       alive = false;
     };
-  }, [near, message.id, message.hasMedia, loadMedia]);
+    // An HD copy that comes later swaps the file.
+  }, [near, message.id, message.hasMedia, message.hd, loadMedia]);
 
   // With the size known up front the picture takes its place before it loads,
   // so the messages around it stay put.
@@ -266,12 +267,20 @@ function Photo({ message, loadMedia, onOpen }: Pick<MessageBubbleProps, "message
         ].join(" ")}
       />
     );
-    return onOpen ? (
-      <button type="button" onClick={onOpen} aria-label={`Open ${label.toLowerCase()}`} className="mb-1 block max-w-full">
+    const shown = message.hd ? (
+      <span className="relative block w-fit max-w-full">
         {picture}
-      </button>
+        <HdBadge />
+      </span>
     ) : (
       picture
+    );
+    return onOpen ? (
+      <button type="button" onClick={onOpen} aria-label={`Open ${message.hd ? "HD " : ""}${label.toLowerCase()}`} className="mb-1 block max-w-full">
+        {shown}
+      </button>
+    ) : (
+      shown
     );
   }
   return (

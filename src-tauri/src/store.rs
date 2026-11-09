@@ -295,6 +295,10 @@ pub struct Content {
     pub timer: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker_pack: Option<SharedPack>,
+    /// `wa_media` is the HD version the sender's phone sent after the
+    /// standard one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hd: bool,
 }
 
 /// What search looks at in a message: its text and, for a file, its name.
@@ -376,6 +380,7 @@ impl Content {
             mentions_all: false,
             timer: None,
             sticker_pack: None,
+            hd: false,
         }
     }
 
@@ -398,6 +403,7 @@ impl Content {
             mentions_all: false,
             timer: None,
             sticker_pack: None,
+            hd: false,
         }
     }
 
@@ -778,6 +784,8 @@ pub struct MessageDto {
     /// The attachment's size in pixels, when known before it is fetched.
     pub media_width: Option<u32>,
     pub media_height: Option<u32>,
+    /// The photo or video is the HD version.
+    pub hd: bool,
     pub link_preview: Option<LinkPreviewDto>,
     /// Forwarding score: 0 when not forwarded.
     pub forwarded: u32,
@@ -1093,6 +1101,9 @@ pub struct ChatStore {
     /// Messages starred in app state before they arrived.
     #[serde(default)]
     pending_stars: HashSet<String>,
+    /// HD files that came before the message they upgrade, by its id.
+    #[serde(default)]
+    pending_hd: HashMap<String, CdnRef>,
     /// Messages pushed out of memory by newer ones, by chat: the history
     /// database keeps them.
     #[serde(skip)]
@@ -1153,6 +1164,7 @@ impl Default for ChatStore {
             lists: Vec::new(),
             lists_synced: true,
             pending_stars: HashSet::new(),
+            pending_hd: HashMap::new(),
             evicted: Vec::new(),
             history_complete: HashSet::new(),
             cleared: HashMap::new(),
@@ -1851,6 +1863,9 @@ impl ChatStore {
         }
         let mut message = incoming.message;
         message.starred |= self.pending_stars.remove(&message.id);
+        if let Some(file) = self.pending_hd.remove(&message.id) {
+            upgrade(&mut message, file);
+        }
         message.author_jid = incoming.sender.as_deref().map(|s| self.canonical(s));
         message.wire = (!message.from_me
             && (incoming.chat != chat_id || incoming.sender != message.author_jid))
@@ -2977,6 +2992,23 @@ impl ChatStore {
     /// photo or file keeps its file and takes the new caption. Ignored for
     /// someone else's message, a deleted one, or an edit older than the
     /// one shown. Returns the message when it changed.
+    /// Puts the HD version of a photo or video in place of the standard file
+    /// the message came with. Returns the message when it changed; one not
+    /// here yet gets it when it comes.
+    pub fn upgrade_to_hd(&mut self, chat: &str, id: &str, file: CdnRef) -> Option<MessageDto> {
+        let chat_id = self.canonical(chat);
+        let Some(message) = self.chats.get_mut(&chat_id).and_then(|c| c.messages.iter_mut().find(|m| m.id == id)) else {
+            self.pending_hd.insert(id.to_string(), file);
+            return None;
+        };
+        if message.deleted.is_some() || message.content.wa_media.as_ref().is_some_and(|known| known.sha256 == file.sha256) {
+            return None;
+        }
+        upgrade(message, file);
+        let message = message.clone();
+        Some(self.to_dto(&chat_id, &message))
+    }
+
     pub fn edit_message(&mut self, chat: &str, id: &str, editor: Option<&str>, new: Content, at_ms: i64) -> Option<MessageDto> {
         let chat_id = self.canonical(chat);
         let editor = editor.map(|e| self.canonical(e));
@@ -3378,6 +3410,7 @@ impl ChatStore {
                 .collect(),
             media_width: photo.map(|r| r.width).filter(|w| *w > 0),
             media_height: photo.map(|r| r.height).filter(|h| *h > 0),
+            hd: m.content.hd,
             link_preview: m.content.link.as_ref().map(|l| LinkPreviewDto {
                 url: l.url.clone(),
                 title: l.title.clone(),
@@ -3473,6 +3506,19 @@ fn deleted_or_preview(message: &StoredMessage) -> String {
 
 /// Files a message in order. Returns what no longer fits in memory, for
 /// the history database.
+/// Gives a photo or video its HD file. The size the sender gave for the
+/// standard one is kept when the HD copy says none.
+fn upgrade(message: &mut StoredMessage, mut file: CdnRef) {
+    if let Some(known) = &message.content.wa_media {
+        if file.width == 0 || file.height == 0 {
+            (file.width, file.height) = (known.width, known.height);
+        }
+        file.kind = known.kind.clone();
+    }
+    message.content.wa_media = Some(file);
+    message.content.hd = true;
+}
+
 fn insert_message(chat: &mut StoredChat, message: StoredMessage) -> Vec<StoredMessage> {
     if chat.messages.iter().any(|m| m.id == message.id) {
         return Vec::new();
@@ -3516,6 +3562,47 @@ mod tests {
                 expires_in: None,
                 expires_at_ms: None,
             },
+        }
+    }
+
+    fn photo_file(sha256: &str, width: u32) -> CdnRef {
+        CdnRef {
+            path: "/v/x".into(),
+            key: "a2V5".into(),
+            sha256: sha256.into(),
+            enc_sha256: "ZW5j".into(),
+            size: 1,
+            mime: Some("image/jpeg".into()),
+            width,
+            height: width,
+            kind: None,
+            file_name: None,
+        }
+    }
+
+    #[test]
+    fn hd_copies_replace_the_file_whenever_they_come() {
+        let chat = "351900000000@s.whatsapp.net";
+        let mut store = ChatStore::default();
+        for (id, hd_first) in [("a", false), ("b", true)] {
+            if hd_first {
+                assert!(store.upgrade_to_hd(chat, id, photo_file("hd", 0)).is_none());
+            }
+            let mut sd = incoming(chat, id, 1_000, true);
+            sd.message.content = Content::media(MsgKind::Image, "Photo", None);
+            sd.message.content.wa_media = Some(photo_file("sd", 800));
+            store.ingest(sd, false);
+            if !hd_first {
+                assert!(store.upgrade_to_hd(chat, id, photo_file("hd", 0)).is_some_and(|dto| dto.hd));
+                assert!(store.upgrade_to_hd(chat, id, photo_file("hd", 0)).is_none(), "already HD");
+            }
+        }
+        let messages = &store.chats[chat].messages;
+        assert_eq!(messages.len(), 2);
+        for m in messages {
+            let file = m.content.wa_media.as_ref().unwrap();
+            assert!(m.content.hd, "{}", m.id);
+            assert_eq!((file.sha256.as_str(), file.width), ("hd", 800), "{}", m.id);
         }
     }
 
