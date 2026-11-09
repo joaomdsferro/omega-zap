@@ -14,6 +14,7 @@ import {
   type GroupMember,
   type MemberChange,
   type Mention,
+  type DeliveryStatus,
   type Message,
   type LinkPreview,
   type OutgoingMedia,
@@ -68,11 +69,20 @@ const HIGHLIGHT_MS = 10_000;
 /** Matches the transition on `.chat-highlight::after`. */
 const HIGHLIGHT_FADE_MS = 600;
 
+const DELIVERY_RANK: Record<DeliveryStatus, number> = { sent: 0, delivered: 1, read: 2 };
+
+/**
+ * Puts `message` in the list, in place of the one with its id. Its ticks
+ * never go back: a send's reply can land after the receipt that already
+ * marked it read, and must not show it as only sent again.
+ */
 function upsert(messages: Message[], message: Message): Message[] {
   const index = messages.findIndex((m) => m.id === message.id);
   if (index === -1) return [...messages, message];
   const next = [...messages];
-  next[index] = message;
+  const shown = messages[index].status;
+  const behind = shown && message.status && DELIVERY_RANK[message.status] < DELIVERY_RANK[shown];
+  next[index] = behind ? { ...message, status: shown } : message;
   return next;
 }
 
