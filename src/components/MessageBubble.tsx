@@ -6,7 +6,7 @@ import { authorColor } from "../lib/avatar";
 import { formatMessageTime, formatVoiceDuration, timerLabel } from "../lib/format";
 import { fetchLinkPreview, findLinks, isPlayable, readyLinkPreview } from "../lib/links";
 import { useSettings } from "../settings/settings";
-import { Attachments, HdBadge } from "./Attachments";
+import { Attachments, HdBadge, isVisual, plays, useMediaUrl, useNear } from "./Attachments";
 import { Waveform } from "./AudioPlayer";
 import type { LoadMedia } from "./Attachments";
 import { LinkCard, openLink } from "./LinkCard";
@@ -58,6 +58,8 @@ interface MessageBubbleProps {
   loadLinkThumbnail?: (message: Message) => Promise<string>;
   /** Opens a photo or video full-window; `index` picks the attachment. */
   onOpenPhoto?: (message: Message, index: number) => void;
+  /** The message `replyTo` quotes, when it is loaded here: a photo shows in the quote and opens from it. */
+  quoted?: Message;
   onReact?: (message: Message, emoji: string) => void;
   /** Stars the message, or takes the star away. */
   onStar?: (message: Message) => void;
@@ -316,7 +318,36 @@ function Photo({ message, loadMedia, onOpen }: Pick<MessageBubbleProps, "message
 const BIG_EMOJI = [0, 48, 40, 32];
 
 
-function Quote({ quote, onJumpTo }: { quote: ReplyQuote; onJumpTo?: (messageId: string) => void }) {
+/** The photo or video a quoted message carries, as the viewer names it. */
+function quotedPicture(message: Message | undefined) {
+  if (!message || message.deleted || !message.hasMedia) return null;
+  if (message.attachments?.length) {
+    const index = message.attachments.findIndex(isVisual);
+    return index < 0 ? null : { index, video: plays(message.attachments[index]) };
+  }
+  return message.kind === "image" ? { index: 0, video: false } : null;
+}
+
+/** The quoted photo, small, at the quote's end as WhatsApp shows it. Videos aren't fetched just for this. */
+function QuoteThumb({ message, index, video, loadMedia }: { message: Message; index: number; video: boolean; loadMedia?: LoadMedia }) {
+  const el = useRef<HTMLSpanElement>(null);
+  const near = useNear(el);
+  const url = useMediaUrl(message, index, loadMedia, near && !video);
+  return (
+    <span ref={el} className="-my-1.5 -mr-2 ml-2 flex h-15.5 w-15.5 shrink-0 items-center justify-center overflow-hidden bg-(--quote-bg) text-(--text-secondary)">
+      {video ? <PlayIcon size={20} /> : url && url !== "failed" ? <img src={url} alt="" draggable={false} className="h-full w-full object-cover" /> : null}
+    </span>
+  );
+}
+
+function Quote({ quote, onJumpTo, quoted, loadMedia, onOpenPhoto }: {
+  quote: ReplyQuote;
+  onJumpTo?: (messageId: string) => void;
+  quoted?: Message;
+  loadMedia?: LoadMedia;
+  onOpenPhoto?: (message: Message, index: number) => void;
+}) {
+  const picture = loadMedia ? quotedPicture(quoted) : null;
   // Ours stands out with a tag; anyone else's is in the colour of their name.
   const color = quote.fromMe ? "var(--accent)" : authorColor(quote.author);
   const body = (
@@ -336,12 +367,27 @@ function Quote({ quote, onJumpTo }: { quote: ReplyQuote; onJumpTo?: (messageId: 
       </p>
     </>
   );
-  const box = "mb-1 block w-full overflow-hidden rounded-[7.5px] border-l-4 bg-(--quote-bg) px-2 py-1.5 text-left";
+  const box = "mb-1 flex w-full items-center overflow-hidden rounded-[7.5px] border-l-4 bg-(--quote-bg) px-2 py-1.5 text-left";
+  const content = (
+    <>
+      <span className="block min-w-0 flex-1">{body}</span>
+      {picture && quoted ? <QuoteThumb message={quoted} index={picture.index} video={picture.video} loadMedia={loadMedia} /> : null}
+    </>
+  );
+  const hover = "transition-colors hover:bg-[color-mix(in_oklab,var(--quote-bg),var(--text-primary)_6%)]";
+  // A quoted photo opens itself; anything else takes you to the message.
+  if (picture && quoted && onOpenPhoto) {
+    return (
+      <button type="button" onClick={() => onOpenPhoto(quoted, picture.index)} aria-label={`Open the ${picture.video ? "video" : "photo"} from ${quote.author}`} style={{ borderColor: color }} className={`${box} ${hover}`}>
+        {content}
+      </button>
+    );
+  }
   const id = quote.id;
-  if (!id || !onJumpTo) return <div className={box} style={{ borderColor: color }}>{body}</div>;
+  if (!id || !onJumpTo) return <div className={box} style={{ borderColor: color }}>{content}</div>;
   return (
-    <button type="button" onClick={() => onJumpTo(id)} aria-label={`Go to the message from ${quote.author}`} style={{ borderColor: color }} className={`${box} transition-colors hover:bg-[color-mix(in_oklab,var(--quote-bg),var(--text-primary)_6%)]`}>
-      {body}
+    <button type="button" onClick={() => onJumpTo(id)} aria-label={`Go to the message from ${quote.author}`} style={{ borderColor: color }} className={`${box} ${hover}`}>
+      {content}
     </button>
   );
 }
@@ -372,7 +418,7 @@ const LONG_PRESS_MS = 450;
 /** WhatsApp's forwarding score from which a message counts as forwarded many times. */
 const FORWARDED_MANY = 5;
 
-export const MessageBubble = memo(function MessageBubble({ message, account, showAuthor, sender, tail, loadMedia, openMedia, loadLinkThumbnail, onOpenPhoto, onReact, onStar, onReply, onForward, onDelete, onJumpTo, onOpenPerson, flash, highlight, pinned, onEdit, onPin, onSelect, onVote, onAddPack, onMessageContact, moreActions, onRetry }: MessageBubbleProps) {
+export const MessageBubble = memo(function MessageBubble({ message, account, showAuthor, sender, tail, loadMedia, openMedia, loadLinkThumbnail, onOpenPhoto, quoted, onReact, onStar, onReply, onForward, onDelete, onJumpTo, onOpenPerson, flash, highlight, pinned, onEdit, onPin, onSelect, onVote, onAddPack, onMessageContact, moreActions, onRetry }: MessageBubbleProps) {
   const { settings } = useSettings();
   const [picking, setPicking] = useState(false);
   // The reactions' details, opened from their pill.
@@ -676,7 +722,7 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
         ) : null}
 
         {message.replyTo ? (
-          <Quote quote={message.replyTo} onJumpTo={onJumpTo} />
+          <Quote quote={message.replyTo} onJumpTo={onJumpTo} quoted={quoted} loadMedia={loadMedia} onOpenPhoto={onOpenPhoto} />
         ) : null}
 
         {message.attachments?.length ? (

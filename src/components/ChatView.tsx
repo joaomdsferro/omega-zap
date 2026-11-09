@@ -425,6 +425,8 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
     [messages],
   );
 
+  /** Loaded messages by id, so a quote can show the photo it answers. */
+  const byId = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [deleting, setDeleting] = useState<Message[] | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
@@ -937,6 +939,7 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
                     openMedia={openMedia}
                     loadLinkThumbnail={loadLinkThumbnail}
                     onOpenPhoto={loadMedia ? openPhoto : undefined}
+                    quoted={message.replyTo?.id ? byId.get(message.replyTo.id) : undefined}
                     {...(message.outbox
                       ? {
                           // Not on the network yet: it can only be sent again or let go.
