@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use presage::libsignal_service::configuration::Endpoint;
 use presage::libsignal_service::content::DataMessage;
 use presage::libsignal_service::prelude::{ProtobufMessage, Uuid};
-use presage::libsignal_service::proto::data_message::{Quote as QuoteProto, Sticker};
+use presage::libsignal_service::proto::data_message::Sticker;
 use presage::libsignal_service::proto::sync_message::{StickerPackOperation, sticker_pack_operation};
 use presage::libsignal_service::proto::{Pack, SyncMessage, pack};
 use presage::libsignal_service::push_service::{AttachmentV2UploadAttributes, HttpAuthOverride, PushService};
@@ -178,12 +178,7 @@ pub async fn send_sticker(manager: &mut Signal, sticker: OutgoingSticker, ts: u6
         .ok_or("Nothing was uploaded.")?
         .map_err(|e| e.to_string())?;
     let media = media_of(&pointer, "sticker").ok_or("The upload came back without a reference.")?;
-    let quote = sticker.quote.map(|q| QuoteProto {
-        id: Some(q.ts),
-        author_aci: Some(q.author),
-        text: Some(q.text),
-        ..Default::default()
-    });
+    let quote = sticker.quote.map(SendQuote::into_proto);
     let message = DataMessage {
         sticker: Some(Sticker {
             pack_id: Some(hex::decode(&sticker.pack_id).map_err(|_| "Unknown pack.")?),

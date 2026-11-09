@@ -531,7 +531,12 @@ pub struct QuoteSource {
     pub sender: Option<String>,
     pub from_me: bool,
     pub ts_ms: i64,
+    /// How the quote shows it here.
     pub text: String,
+    /// Its own text, or caption when it has files.
+    pub body: String,
+    /// Its Signal files, as (type, file name).
+    pub files: Vec<(String, Option<String>)>,
 }
 
 /// What is needed to react to a message.
@@ -2936,6 +2941,8 @@ impl ChatStore {
             from_me: message.from_me,
             ts_ms: message.ts_ms,
             text: message.content.preview(),
+            body: message.content.text.clone().unwrap_or_default(),
+            files: message.content.attachments.iter().map(|a| (a.mime.clone(), a.file_name.clone())).collect(),
         })
     }
 

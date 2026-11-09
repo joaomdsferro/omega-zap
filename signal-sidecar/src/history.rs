@@ -359,9 +359,13 @@ async fn read(
                             _ => None,
                         },
                         ts: q.targetSentTimestamp,
-                        text: Some(q.text.body.clone())
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| "Message".into()),
+                        text: crate::quote_text(
+                            q.text.as_ref().map(|t| t.body.clone()).filter(|t| !t.trim().is_empty()),
+                            &q.attachments
+                                .iter()
+                                .map(|a| (a.contentType.as_deref().unwrap_or(""), a.fileName.clone()))
+                                .collect::<Vec<_>>(),
+                        ),
                     }),
                     _ => None,
                 };

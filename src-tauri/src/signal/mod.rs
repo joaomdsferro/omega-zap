@@ -1358,7 +1358,14 @@ impl SignalManager {
             Some(sender) if !source.from_me => sender,
             _ => store.own_id().ok_or("Signal is not connected.")?.to_string(),
         };
-        let quote = serde_json::json!({ "ts": source.ts_ms, "author": author, "text": source.text });
+        // A quoted photo goes as what it is, so Signal shows it as one; its
+        // text is then only the caption.
+        let (text, files) = if source.files.is_empty() {
+            (&source.text, Vec::new())
+        } else {
+            (&source.body, source.files.iter().map(|(mime, name)| serde_json::json!({ "mime": mime, "fileName": name })).collect())
+        };
+        let quote = serde_json::json!({ "ts": source.ts_ms, "author": author, "text": text, "attachments": files });
         Ok(Some((quote, ReplyRef { author_jid: Some(author), id: Some(id.to_string()), text: source.text })))
     }
 

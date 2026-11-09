@@ -23,6 +23,7 @@ use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{Content, ContentBody, DataMessage, GroupContextV2};
 use presage::libsignal_service::proto::{AttachmentPointer, BodyRange, EditMessage, Preview, body_range};
 use presage::libsignal_service::proto::attachment_pointer::AttachmentIdentifier;
+use presage::libsignal_service::proto::data_message::quote::QuotedAttachment;
 use presage::libsignal_service::proto::data_message::{Delete, Quote as QuoteProto, Reaction};
 use presage::libsignal_service::push_service::PushService;
 use presage::libsignal_service::sender::AttachmentSpec;
@@ -261,7 +262,48 @@ async fn link_preview(manager: &mut Signal, preview: SendPreview, ts: u64) -> Pr
 struct SendQuote {
     ts: u64,
     author: String,
+    /// The quoted message's text, or its caption when it has files.
     text: String,
+    /// The quoted message's files, which Signal shows as "Photo", "Video"…
+    /// beside the caption.
+    #[serde(default)]
+    attachments: Vec<QuotedFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotedFile {
+    mime: String,
+    file_name: Option<String>,
+}
+
+impl SendQuote {
+    fn into_proto(self) -> QuoteProto {
+        QuoteProto {
+            id: Some(self.ts),
+            author_aci: Some(self.author),
+            text: Some(self.text).filter(|text| !text.is_empty()),
+            attachments: self
+                .attachments
+                .into_iter()
+                .map(|file| QuotedAttachment { content_type: Some(file.mime), file_name: file.file_name, thumbnail: None })
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// What a quote shows: the quoted text, or what the quoted message's files
+/// are ("Photo", "Photo: caption"), from their types and names.
+fn quote_text(text: Option<String>, files: &[(&str, Option<String>)]) -> String {
+    let kinds: Vec<_> = files.iter().map(|(mime, name)| (attachment_kind(mime, false, false), name.clone())).collect();
+    match summarize(text, &kinds) {
+        Some(("voice", _, _)) => "Voice message".into(),
+        Some((_, Some(text), Some(label))) => format!("{label}: {text}"),
+        Some((_, None, Some(label))) => label,
+        Some((_, Some(text), None)) => text,
+        _ => "Message".into(),
+    }
 }
 
 /// A message as read receipts name it: who wrote it and when.
@@ -871,7 +913,10 @@ impl Receiver {
         let quote = message.quote.as_ref().map(|q| Quote {
             author: aci(&q.author_aci, &q.author_aci_binary),
             ts: q.id,
-            text: non_empty(&q.text).unwrap_or_else(|| "Message".into()),
+            text: quote_text(
+                non_empty(&q.text),
+                &q.attachments.iter().map(|a| (a.content_type.as_deref().unwrap_or(""), a.file_name.clone())).collect::<Vec<_>>(),
+            ),
         });
         emit(Event::Message {
             chat: chat_id(thread),
@@ -1374,12 +1419,7 @@ async fn send_file(manager: &mut Signal, chat: &str, file: OutgoingFile, ts: u64
         .ok_or("Nothing was uploaded.")?
         .map_err(|e| e.to_string())?;
     let media = media_of(&pointer, kind).ok_or("The upload came back without a reference.")?;
-    let quote = file.quote.map(|q| QuoteProto {
-        id: Some(q.ts),
-        author_aci: Some(q.author),
-        text: Some(q.text),
-        ..Default::default()
-    });
+    let quote = file.quote.map(SendQuote::into_proto);
     let message = DataMessage {
         body: file.caption,
         attachments: vec![pointer],
@@ -1503,12 +1543,7 @@ async fn session(
             command = commands.recv() => match command {
                 Some(Command::Send { id, chat, text, ts, quote, preview, ranges, expire }) => {
                     know_timer(&chat, expire);
-                    let quote = quote.map(|q| QuoteProto {
-                        id: Some(q.ts),
-                        author_aci: Some(q.author),
-                        text: Some(q.text),
-                        ..Default::default()
-                    });
+                    let quote = quote.map(SendQuote::into_proto);
                     let preview = match preview {
                         Some(preview) => vec![link_preview(&mut sender, preview, ts).await],
                         None => Vec::new(),
@@ -1541,12 +1576,7 @@ async fn session(
                     emit(Event::Done { id, error });
                 }
                 Some(Command::Edit { id, chat, target_ts, text, ranges, quote, ts }) => {
-                    let quote = quote.map(|q| QuoteProto {
-                        id: Some(q.ts),
-                        author_aci: Some(q.author),
-                        text: Some(q.text),
-                        ..Default::default()
-                    });
+                    let quote = quote.map(SendQuote::into_proto);
                     // The whole message again, as it now is, naming the one first sent.
                     let message = DataMessage { body: Some(text), body_ranges: body_ranges(ranges), quote, ..Default::default() };
                     let wrap = |message| {
@@ -1781,6 +1811,15 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_photo_reads_as_one() {
+        assert_eq!(quote_text(None, &[("image/jpeg", None)]), "Photo");
+        assert_eq!(quote_text(Some("look".into()), &[("image/jpeg", None)]), "Photo: look");
+        assert_eq!(quote_text(None, &[("application/pdf", Some("cv.pdf".into()))]), "cv.pdf");
+        assert_eq!(quote_text(Some("hi".into()), &[]), "hi");
+        assert_eq!(quote_text(None, &[]), "Message");
+    }
 
     #[test]
     fn albums_and_files_are_summarized() {
