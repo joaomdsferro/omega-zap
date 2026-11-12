@@ -38,5 +38,13 @@ fn main() {
         unsafe { std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1") };
     }
 
+    // WebKitGTK's DMA-BUF renderer makes the media viewer's thumbnail strip
+    // flicker while a video plays. Turning it off stops that. Setting the
+    // variable yourself (even to 0) keeps your choice.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
+
     omega_zap_lib::run()
 }
