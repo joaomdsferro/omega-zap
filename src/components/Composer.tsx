@@ -778,7 +778,8 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
 
   return (
     <div ref={root} className="relative shrink-0 bg-(--composer-bg)">
-      {selected && !recording && !disabled ? (
+      {/* With the styles already open over the box, a second set over the selection only covers them. */}
+      {selected && !formatOpen && !recording && !disabled ? (
         <SelectionBar input={input} rect={selected} within={root} onMore={() => setFormatOpen(true)} />
       ) : null}
       {emojiOpen ? (
