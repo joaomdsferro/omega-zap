@@ -166,12 +166,39 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
     const root = box.current;
     if (!root) return;
     const html = editorHtml(value, 20, marked.current);
-    if (root.innerHTML !== html) root.innerHTML = html;
-    else if (typed) {
+    if (root.innerHTML !== html) {
+      // Emptying the box takes its scroll back to the top.
+      const scroll = root.scrollTop;
+      root.innerHTML = html;
+      root.scrollTop = scroll;
+    } else if (typed) {
       selection.current = { start, end };
       return;
     }
     placeSelection(start, end);
+    revealCaret(end);
+  }
+
+  /** Scrolls the box so the cursor, at `offset`, can be seen. A cursor on an
+   * empty line has no box of its own to measure, so a mark is put there for
+   * a moment. */
+  function revealCaret(offset: number) {
+    const root = box.current;
+    if (!root || document.activeElement !== root || root.scrollHeight <= root.clientHeight) return;
+    const range = document.createRange();
+    range.setStart(...pointAt(root, offset));
+    let rect = range.getBoundingClientRect();
+    if (rect.height === 0) {
+      const mark = document.createElement("span");
+      mark.textContent = "​";
+      range.insertNode(mark);
+      rect = mark.getBoundingClientRect();
+      mark.remove();
+      placeSelection(selection.current.start, selection.current.end);
+    }
+    const view = root.getBoundingClientRect();
+    if (rect.bottom > view.bottom) root.scrollTop += rect.bottom - view.bottom + 10;
+    else if (rect.top < view.top) root.scrollTop -= view.top - rect.top + 10;
   }
 
   function remember(kind: "type" | "step") {
