@@ -40,7 +40,7 @@ function Characters({ format }: { format: Format }) {
   return (
     <>
       <span className="font-medium text-(--text-primary)">{format.name}:</span>{" "}
-      <code className="rounded-sm bg-(--quote-bg) px-1 py-px font-mono text-[12px] text-(--text-primary)">{code}</code>
+      <code className="rounded-sm bg-(--quote-bg) px-1 py-px font-mono text-[12px] leading-none text-(--text-primary)">{code}</code>
       {rest ? ` ${rest}` : ""}
       {format.shortcut ? <span> · {format.shortcut}</span> : null}
     </>
@@ -74,7 +74,7 @@ export function FormatChips({ input }: { input: RefObject<MessageInputHandle | n
           </button>
         ))}
       </div>
-      <p className="min-h-6 truncate pt-1.5 text-[12.5px] text-(--text-secondary)" aria-live="polite">
+      <p className="mt-1 h-6 truncate text-[12.5px] leading-6 text-(--text-secondary)" aria-live="polite">
         {shown ? <Characters format={shown} /> : "Select text and pick a style, or type the characters shown here."}
       </p>
     </div>
