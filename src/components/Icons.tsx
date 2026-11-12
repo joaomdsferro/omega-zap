@@ -535,3 +535,64 @@ export function OfficialBadge({ size = 16 }: { size?: number }) {
     </svg>
   );
 }
+
+export const BoldIcon = (p: IconProps) => (
+  <Svg strokeWidth={2.4} {...p}>
+    <path d="M7 5h6a3.5 3.5 0 0 1 0 7H7zM7 12h7a3.5 3.5 0 0 1 0 7H7z" />
+  </Svg>
+);
+
+export const ItalicIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M10 5h8M6 19h8M14 5l-4 14" />
+  </Svg>
+);
+
+export const StrikeIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M4 12h16M16 7.5C15.4 5.6 13.8 5 12 5c-2.4 0-4 1.2-4 3 0 1.2.6 2.2 2.2 2.8M8 16.5c.6 1.9 2.2 2.5 4 2.5 2.4 0 4-1.3 4-3.1 0-.6-.1-1.1-.4-1.6" />
+  </Svg>
+);
+
+export const CodeIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M9 8l-4 4 4 4M15 8l4 4-4 4" />
+  </Svg>
+);
+
+export const MonospaceIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
+    <path d="M7 10l2 2-2 2M11 14h5" />
+  </Svg>
+);
+
+export const QuoteIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M5 5v14M9.5 8h9.5M9.5 12h9.5M9.5 16h6" />
+  </Svg>
+);
+
+export const BulletsIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M10 7h9M10 12h9M10 17h9" />
+    <circle cx="5.5" cy="7" r="1.2" fill="currentColor" />
+    <circle cx="5.5" cy="12" r="1.2" fill="currentColor" />
+    <circle cx="5.5" cy="17" r="1.2" fill="currentColor" />
+  </Svg>
+);
+
+export const NumbersIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M10 7h9M10 12h9M10 17h9M4.5 5.5 6 4.5v5M4.5 14.5c.3-.6.9-1 1.5-1 .8 0 1.5.6 1.5 1.3 0 1.2-3 2.2-3 3.7h3" strokeWidth={1.5} />
+  </Svg>
+);
+
+/** "Aa" with a line under it: the formatting tools. */
+export const FormatIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 17 7.5 6 12 17M4.6 13.2h5.8" />
+    <path d="M18.5 11.5v5.5M18.5 13.6c0-1.4-1-2.1-2.2-2.1s-2.3.8-2.3 2.8 1 2.9 2.3 2.9 2.2-.8 2.2-2.2" />
+    <path d="M3 20.5h18" />
+  </Svg>
+);

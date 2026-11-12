@@ -8,7 +8,8 @@ import { formatFileSize, formatVoiceDuration } from "../lib/format";
 import { URL_PATTERN, fetchLinkPreview } from "../lib/links";
 import { EVERYONE, FormattedLine, mentionSpans } from "../lib/markup";
 import { useSettings } from "../settings/settings";
-import { CloseIcon, FileIcon, MicIcon, PauseIcon, PlayIcon, PlusIcon, SendIcon, SmileIcon, TrashIcon } from "./Icons";
+import { FormatChips, SelectionBar } from "./FormatBar";
+import { CloseIcon, FileIcon, FormatIcon, MicIcon, PauseIcon, PlayIcon, PlusIcon, SendIcon, SmileIcon, TrashIcon } from "./Icons";
 import { Avatar } from "./Avatar";
 import { MediaPanel } from "./MediaPanel";
 import { MessageInput, type MessageInputHandle } from "./MessageInput";
@@ -553,6 +554,11 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
   // The text as of the last keystroke, ahead of the render that follows.
   const textNow = useRef(text);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  // The named styles over the box, opened with Aa; they stay until closed.
+  const [formatOpen, setFormatOpen] = useState(false);
+  // Selected text in the box, which gets a small bar of styles over it.
+  const [selected, setSelected] = useState<DOMRect | null>(null);
+  const root = useRef<HTMLDivElement>(null);
   // Recording a voice message, which puts its bar in place of the text box.
   const [recording, setRecording] = useState(false);
   const input = useRef<MessageInputHandle>(null);
@@ -771,7 +777,10 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
     "mb-0.75 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-(--icon) hover:bg-(--hover-bg) disabled:opacity-50";
 
   return (
-    <div className="relative shrink-0 bg-(--composer-bg)">
+    <div ref={root} className="relative shrink-0 bg-(--composer-bg)">
+      {selected && !recording && !disabled ? (
+        <SelectionBar input={input} rect={selected} within={root} onMore={() => setFormatOpen(true)} />
+      ) : null}
       {emojiOpen ? (
         <div
           ref={panel}
@@ -918,6 +927,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
           ))}
         </ul>
       ) : null}
+      {formatOpen && !recording ? <FormatChips input={input} /> : null}
       {recording && voice && onSendMedia ? (
         <VoiceBar
           key={chatId}
@@ -938,7 +948,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
           type="button"
           onClick={() => setEmojiOpen((open) => !open)}
           disabled={disabled}
-          className={[iconButton, emojiOpen ? "text-(--accent)" : ""].join(" ")}
+          className={emojiOpen ? iconButton.replace("text-(--icon)", "text-(--accent)") : iconButton}
           aria-label="Emoji"
           aria-expanded={emojiOpen}
           title="Emoji"
@@ -949,11 +959,24 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
           type="button"
           onClick={() => picker.current?.click()}
           disabled={disabled || sending || !onAddFiles}
-          className={`${iconButton} mr-1`}
+          className={iconButton}
           aria-label="Attach"
           title={onAddFiles ? "Attach files" : "Files can't be sent here"}
         >
           <PlusIcon size={24} />
+        </button>
+        <button
+          type="button"
+          // Pressing down here would take the selection out of the box.
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => setFormatOpen((open) => !open)}
+          disabled={disabled}
+          className={`${formatOpen ? iconButton.replace("text-(--icon)", "text-(--accent)") : iconButton} mr-1`}
+          aria-label="Formatting"
+          aria-pressed={formatOpen}
+          title="Formatting"
+        >
+          <FormatIcon size={24} />
         </button>
         <input
           ref={picker}
@@ -979,6 +1002,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
             setDismissed(null);
           }}
           onCaret={setCaret}
+          onSelect={setSelected}
           onKeyDown={onKeyDown}
           onPasteFiles={(pasted) => {
             if (emojiOpen && pasteIntoStickers.current?.(pasted)) return;
