@@ -110,7 +110,7 @@ export function SelectionBar({
   }, [rect, within]);
 
   const button =
-    "flex h-8 w-8 items-center justify-center rounded-md text-(--panel-bg) hover:bg-[color-mix(in_srgb,var(--panel-bg)_18%,transparent)]";
+    "flex h-8 w-8 items-center justify-center rounded-md text-(--icon) hover:bg-(--hover-bg) hover:text-(--text-primary)";
   const quote = FORMATS.find((f) => f.id === "quote")!;
   return (
     <div
@@ -118,13 +118,13 @@ export function SelectionBar({
       role="toolbar"
       aria-label="Format the selected text"
       onPointerDown={(event) => event.preventDefault()}
-      className="absolute z-40 flex items-center gap-0.5 rounded-[10px] bg-(--text-primary) p-1"
+      className="absolute z-40 flex items-center gap-0.5 rounded-[10px] border border-(--divider) bg-(--panel-bg) p-1"
       style={{
         left: left ?? 0,
         top,
         transform: "translateY(-100%)",
         visibility: left === null ? "hidden" : "visible",
-        boxShadow: "0 6px 20px rgba(0,0,0,.3)",
+        boxShadow: "0 2px 5px rgba(11,20,26,.26), 0 2px 10px rgba(11,20,26,.16)",
       }}
     >
       {FORMATS.filter((f) => BAR_STYLES.includes(f.id)).map((format) => (
@@ -139,14 +139,14 @@ export function SelectionBar({
           <format.Icon size={18} />
         </button>
       ))}
-      <span className="mx-1 h-5 w-px bg-[color-mix(in_srgb,var(--panel-bg)_30%,transparent)]" aria-hidden />
+      <span className="mx-1 h-5 w-px bg-(--divider)" aria-hidden />
       <button type="button" onClick={() => input.current && quote.apply(input.current)} aria-label="Quote" title="Quote" className={button}>
         <QuoteIcon size={18} />
       </button>
       <button
         type="button"
         onClick={onMore}
-        className="h-8 rounded-md px-2 text-[12.5px] text-[color-mix(in_srgb,var(--panel-bg)_75%,transparent)] hover:bg-[color-mix(in_srgb,var(--panel-bg)_18%,transparent)]"
+        className="h-8 rounded-md px-2 text-[12.5px] text-(--text-secondary) hover:bg-(--hover-bg) hover:text-(--text-primary)"
       >
         More
       </button>
