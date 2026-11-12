@@ -588,6 +588,7 @@ mod tests {
                 reactions: Vec::new(),
                 wire: None,
                 read_by: Vec::new(),
+                receipts: Vec::new(),
                 starred: false,
                 deleted: None,
                 edited_ms: None,

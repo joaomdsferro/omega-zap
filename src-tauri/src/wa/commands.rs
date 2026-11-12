@@ -87,6 +87,11 @@ pub fn wa_group_info(mgr: Mgr<'_>, id: String) -> crate::store::GroupInfoDto {
 }
 
 #[tauri::command]
+pub fn wa_message_info(mgr: Mgr<'_>, chat_id: String, message_id: String) -> Option<crate::store::MessageInfoDto> {
+    mgr.message_info(&chat_id, &message_id)
+}
+
+#[tauri::command]
 pub async fn wa_group_details(mgr: Mgr<'_>, id: String) -> Result<crate::store::GroupInfoDto, String> {
     mgr.group_details(&id).await
 }

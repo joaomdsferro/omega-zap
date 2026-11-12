@@ -295,6 +295,7 @@ fn timer_note(chat: &str, is_group: bool, sender: Option<String>, id: String, ts
             reactions: Vec::new(),
             wire: None,
             read_by: Vec::new(),
+            receipts: Vec::new(),
             starred: false,
             deleted: None,
             edited_ms: None,
@@ -703,6 +704,11 @@ impl SignalManager {
         lock(&self.store).group_info(id)
     }
 
+    /// Who got and read a message of ours, and when.
+    pub fn message_info(&self, chat_id: &str, message_id: &str) -> Option<crate::store::MessageInfoDto> {
+        lock(&self.store).message_info(chat_id, message_id)
+    }
+
     // Signal has no favorites, lists or stars of its own, so these stay on
     // this computer.
 
@@ -1050,6 +1056,7 @@ impl SignalManager {
                     reactions: Vec::new(),
                     wire: None,
                     read_by: Vec::new(),
+                    receipts: Vec::new(),
                     starred: false,
                     deleted: None,
                     edited_ms: None,
@@ -1399,6 +1406,7 @@ impl SignalManager {
                 reactions: Vec::new(),
                 wire: None,
                 read_by: Vec::new(),
+                receipts: Vec::new(),
                 starred: false,
                 deleted: None,
                 edited_ms: None,
@@ -1680,6 +1688,7 @@ impl SignalManager {
                         reactions: Vec::new(),
                         wire: None,
                         read_by: Vec::new(),
+                        receipts: Vec::new(),
                         starred: false,
                         deleted: None,
                         edited_ms: None,
@@ -1797,12 +1806,11 @@ impl SignalManager {
                     drop(store);
                     lock(&self.store).apply_receipt_anywhere(&ids, delivery, sender.as_deref())
                 };
-                if !changed.is_empty() {
-                    for dto in changed {
-                        let _ = self.app.emit("signal://message", dto);
-                    }
-                    self.mark_dirty();
+                for dto in changed {
+                    let _ = self.app.emit("signal://message", dto);
                 }
+                // Who got or read it is kept even when no tick changed.
+                self.mark_dirty();
             }
             BridgeEvent::Read { messages } => {
                 let ids: Vec<String> = messages.iter().map(|m| self.message_id(&m.sender, m.ts)).collect();

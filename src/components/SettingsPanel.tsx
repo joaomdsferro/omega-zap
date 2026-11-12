@@ -9,6 +9,8 @@ import {
   TRAY_BADGES,
   LONG_TEXT_CHARS,
   LONG_TEXT_LINES,
+  MESSAGE_INFO_LAYOUTS,
+  type MessageInfoLayout,
   useSettings,
 } from "../settings/settings";
 import { AccountBadge } from "./AccountBadge";
@@ -401,6 +403,7 @@ export function SettingsPanel({ accounts, onBack, onLink, privacy, microphones }
     setInlineVideos,
     setReactionsInList,
     setCompactMedia,
+    setMessageInfoLayout,
     setShortenLongTexts,
     setLongTextChars,
     setLongTextLines,
@@ -616,6 +619,17 @@ export function SettingsPanel({ accounts, onBack, onLink, privacy, microphones }
                   />
                 </>
               ) : null}
+            </Section>
+
+            <Section title="Message info">
+              <Choice
+                label="List who got and read your messages"
+                name="message-info-layout"
+                stacked
+                options={MESSAGE_INFO_LAYOUTS}
+                value={settings.messageInfoLayout}
+                onChange={(value) => setMessageInfoLayout(value as MessageInfoLayout)}
+              />
             </Section>
 
             <Section title="Chat list">

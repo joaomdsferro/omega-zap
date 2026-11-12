@@ -733,6 +733,7 @@ impl TgManager {
                 reactions: Vec::new(),
                 wire: None,
                 read_by: Vec::new(),
+                receipts: Vec::new(),
                 starred: false,
                 deleted: None,
                 edited_ms: message.edit_date().filter(|_| !message.edit_hide()).map(|at| at.timestamp_millis()),

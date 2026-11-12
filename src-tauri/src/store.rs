@@ -498,6 +498,10 @@ pub struct StoredMessage {
     /// Who has read a message of ours in a group, until everyone has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_by: Vec<String>,
+    /// When each person got and read a message of ours, as their receipts
+    /// said: what message info lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<Receipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +516,35 @@ pub struct StoredMessage {
     /// When it disappears: set once its countdown starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
+}
+
+/// When one person got and read a message of ours.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub who: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_ms: Option<i64>,
+}
+
+/// Notes that `who` got, or read, a message at `at`. Reading it means they
+/// got it too. Earlier times are kept: a receipt can be sent again.
+fn note_receipt(message: &mut StoredMessage, who: &str, delivery: Delivery, at: i64) {
+    if delivery == Delivery::Sent {
+        return;
+    }
+    let receipt = match message.receipts.iter_mut().position(|r| r.who == who) {
+        Some(at) => &mut message.receipts[at],
+        None => {
+            message.receipts.push(Receipt { who: who.to_string(), delivered_ms: None, read_ms: None });
+            message.receipts.last_mut().expect("just pushed")
+        }
+    };
+    receipt.delivered_ms.get_or_insert(at);
+    if delivery == Delivery::Read {
+        receipt.read_ms.get_or_insert(at);
+    }
 }
 
 /// How a message was deleted. Kept rather than dropped, so a history replay
@@ -929,6 +962,28 @@ pub struct MemberDto {
     pub is_me: bool,
     pub admin: bool,
     pub about: Option<String>,
+}
+
+/// Who got and read a message of ours, for its info panel.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageInfoDto {
+    pub sent_ms: i64,
+    pub is_group: bool,
+    pub status: Option<Delivery>,
+    /// Everyone it went to: those whose receipts came, then, in a group, the
+    /// members still to get it.
+    pub recipients: Vec<RecipientDto>,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipientDto {
+    pub id: String,
+    pub name: String,
+    pub avatar: Option<String>,
+    pub delivered_ms: Option<i64>,
+    pub read_ms: Option<i64>,
 }
 
 /// A group just made: its id, and who could not be added to it.
@@ -1631,6 +1686,36 @@ impl ChatStore {
             participants,
             id,
         }
+    }
+
+    /// Who got and read a message of ours, and when. None for a message
+    /// that is not ours or not kept.
+    pub fn message_info(&self, chat: &str, id: &str) -> Option<MessageInfoDto> {
+        let (stored, message) = self.find_message(chat, id)?;
+        if !message.from_me {
+            return None;
+        }
+        let person = |who: &str, delivered_ms, read_ms| {
+            let who = self.canonical(who);
+            RecipientDto {
+                name: self.display_name(&who),
+                avatar: self.chats.get(&who).and_then(|c| c.avatar_id.as_deref()).map(|pic| avatar_file(&who, pic)),
+                id: who,
+                delivered_ms,
+                read_ms,
+            }
+        };
+        let mut recipients: Vec<RecipientDto> =
+            message.receipts.iter().map(|r| person(&r.who, r.delivered_ms, r.read_ms)).collect();
+        if stored.is_group {
+            for member in &stored.participants {
+                let member = self.canonical(member);
+                if !self.own_ids.contains(&member) && !recipients.iter().any(|r| r.id == member) {
+                    recipients.push(person(&member, None, None));
+                }
+            }
+        }
+        Some(MessageInfoDto { sent_ms: message.ts_ms, is_group: stored.is_group, status: message.status, recipients })
     }
 
     /// Keeps what a lookup of one group found beyond its members.
@@ -2738,10 +2823,24 @@ impl ChatStore {
                 named.map(|m| m.ts_ms).max()
             })
             .flatten();
+        // One to one, a receipt with no sender is from the other person.
+        let who = reader.clone().or_else(|| (!is_group).then(|| chat_id.clone()));
+        let now = now_ms();
         let mut changed = Vec::new();
         for message in stored.messages.iter_mut().filter(|m| m.from_me) {
-            let covered = ids.contains(&message.id) || up_to.is_some_and(|ts| message.ts_ms <= ts);
-            if !covered || message.status == Some(Delivery::Read) {
+            let named = ids.contains(&message.id);
+            let covered = named || up_to.is_some_and(|ts| message.ts_ms <= ts);
+            if !covered {
+                continue;
+            }
+            // Older messages it covers only when it moves them on: one read
+            // long ago, from before receipts were kept, is not read now.
+            if let Some(who) = &who
+                && (named || message.status.is_none_or(|s| s < delivery))
+            {
+                note_receipt(message, who, delivery, now);
+            }
+            if message.status == Some(Delivery::Read) {
                 continue;
             }
             let mut delivery = delivery;
@@ -3589,6 +3688,7 @@ mod tests {
                 reactions: Vec::new(),
                 wire: None,
                 read_by: Vec::new(),
+                receipts: Vec::new(),
                 starred: false,
                 deleted: None,
                 edited_ms: None,
@@ -4217,6 +4317,30 @@ mod tests {
         assert_eq!(changed[0].status, Some(Delivery::Delivered));
         let changed = store.apply_receipt_anywhere(&["7".into()], Delivery::Read, Some("rui"));
         assert_eq!(changed[0].status, Some(Delivery::Read));
+    }
+
+    #[test]
+    fn message_info_lists_who_got_and_read_it() {
+        let mut store = ChatStore::default();
+        store.set_own_ids(vec!["me".to_string()]);
+        let member = |id: &str| GroupMember { id: id.into(), pn: None, lid: None, admin: false, super_admin: false };
+        let mut message = incoming("g.ab", "7", 7, true);
+        message.is_group = true;
+        store.ingest(message, false);
+        store.set_group_participants("g.ab", &[member("me"), member("ana"), member("rui"), member("eva")]);
+
+        store.apply_receipt("g.ab", &["7".into()], Delivery::Delivered, Some("ana"));
+        store.apply_receipt("g.ab", &["7".into()], Delivery::Read, Some("ana"));
+        store.apply_receipt("g.ab", &["7".into()], Delivery::Read, Some("rui"));
+        // A receipt sent again keeps the first time.
+        let first = store.message_info("g.ab", "7").unwrap().recipients[0].read_ms;
+        store.apply_receipt("g.ab", &["7".into()], Delivery::Read, Some("ana"));
+
+        let info = store.message_info("g.ab", "7").unwrap();
+        let who: Vec<_> = info.recipients.iter().map(|r| (r.id.as_str(), r.delivered_ms.is_some(), r.read_ms.is_some())).collect();
+        assert_eq!(who, [("ana", true, true), ("rui", true, true), ("eva", false, false)]);
+        assert_eq!(info.recipients[0].read_ms, first);
+        assert_eq!(info.status, Some(Delivery::Delivered));
     }
 
     #[test]

@@ -804,6 +804,7 @@ impl WaManager {
             reactions: Vec::new(),
             wire: None,
             read_by: Vec::new(),
+            receipts: Vec::new(),
             starred: false,
             deleted: None,
             edited_ms: None,
@@ -1649,6 +1650,11 @@ impl WaManager {
 
     pub fn group_info(&self, id: &str) -> store::GroupInfoDto {
         lock(&self.store).group_info(id)
+    }
+
+    /// Who got and read a message of ours, and when.
+    pub fn message_info(&self, chat_id: &str, message_id: &str) -> Option<store::MessageInfoDto> {
+        lock(&self.store).message_info(chat_id, message_id)
     }
 
     /// A group's info fresh from the network: members and their roles,

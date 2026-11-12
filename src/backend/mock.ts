@@ -1,7 +1,7 @@
 import { matches } from "../lib/search";
 import { hueFor, initialsFor } from "../lib/avatar";
 import { DEMO_CHATS, DEMO_MESSAGES } from "../data/demo-chats";
-import type { BackendEvent, Chat, ChatBackend, Contact, CustomList, GroupInfo, MemberChange, Mention, Message, OutgoingLink, PinNote, Pins, StarredMessage } from "./types";
+import type { BackendEvent, Chat, ChatBackend, Contact, CustomList, GroupInfo, MemberChange, Mention, Message, MessageInfo, OutgoingLink, PinNote, Pins, StarredMessage } from "./types";
 
 /** A demo pin or unpin; pins that were undone are marked so. */
 type MockPin = PinNote & { unpinned?: boolean };
@@ -77,6 +77,33 @@ export class MockBackend implements ChatBackend {
 
   /** Demo groups as changed from here, by id. */
   private groups = new Map<string, GroupInfo>();
+
+  /** Demo message info: in a group its other members, the first ones having read it. */
+  async messageInfo(chatId: string, messageId: string): Promise<MessageInfo | null> {
+    const message = this.messages.get(chatId)?.find((m) => m.id === messageId);
+    if (!message?.fromMe) return null;
+    const chat = this.chats.find((c) => c.id === chatId);
+    const sentAt = Date.parse(message.sentAt);
+    const people = chat?.isGroup
+      ? (await this.groupInfo(chatId)).participants.filter((p) => !p.isMe).map((p) => p.name)
+      : [chat?.name ?? "Someone"];
+    return {
+      sentAt,
+      isGroup: Boolean(chat?.isGroup),
+      status: message.status,
+      recipients: people.map((name, i) => {
+        const got = message.status !== "sent" && i < Math.ceil(people.length * 0.7);
+        const read = message.status === "read" || (got && i < Math.ceil(people.length * 0.4));
+        return {
+          id: name,
+          name,
+          avatarHue: hueFor(name),
+          deliveredAt: got || read ? sentAt + 60_000 * (i + 1) : undefined,
+          readAt: read ? sentAt + 60_000 * (i + 4) : undefined,
+        };
+      }),
+    };
+  }
 
   /** Demo group info: whoever wrote in the group are its members. */
   async groupInfo(id: string): Promise<GroupInfo> {

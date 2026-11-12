@@ -174,6 +174,14 @@ export const CHAT_MIN = 380;
 export const LONG_TEXT_CHARS = { min: 200, max: 5000, step: 100 };
 export const LONG_TEXT_LINES = { min: 4, max: 100, step: 2 };
 
+/** How message info lists who got and read a message of ours. */
+export type MessageInfoLayout = "progress" | "whatsapp" | "signal";
+export const MESSAGE_INFO_LAYOUTS: { value: MessageInfoLayout; label: string }[] = [
+  { value: "progress", label: "Progress, then everyone" },
+  { value: "whatsapp", label: "Read by and delivered to, as on WhatsApp" },
+  { value: "signal", label: "Grouped with counts, as on Signal" },
+];
+
 export interface Settings {
   theme: ThemeId;
   /** Accent colour over the theme's own. */
@@ -199,6 +207,7 @@ export interface Settings {
   fetchLinkPreviews: boolean;
   /** GIFs at the size they were sent and smaller stickers, instead of WhatsApp's sizes. */
   compactMedia: boolean;
+  messageInfoLayout: MessageInfoLayout;
   /** Long texts show their start and a "Read more". */
   shortenLongTexts: boolean;
   /** Where a long text is cut: at most this many characters... */
@@ -234,6 +243,7 @@ const DEFAULTS: Settings = {
   reactionsInList: true,
   fetchLinkPreviews: true,
   compactMedia: false,
+  messageInfoLayout: "progress",
   shortenLongTexts: true,
   longTextChars: 700,
   longTextLines: 18,
@@ -304,6 +314,9 @@ function load(parsed: Stored): Settings {
     reactionsInList: parsed.reactionsInList !== false,
     fetchLinkPreviews: parsed.fetchLinkPreviews !== false,
     compactMedia: parsed.compactMedia === true,
+    messageInfoLayout: MESSAGE_INFO_LAYOUTS.some((l) => l.value === parsed.messageInfoLayout)
+      ? (parsed.messageInfoLayout as MessageInfoLayout)
+      : DEFAULTS.messageInfoLayout,
     shortenLongTexts: parsed.shortenLongTexts !== false,
     longTextChars: Number.isFinite(parsed.longTextChars)
       ? clamp(parsed.longTextChars as number, LONG_TEXT_CHARS.min, LONG_TEXT_CHARS.max)
@@ -345,6 +358,7 @@ interface SettingsContextValue {
   setInlineVideos: (inline: boolean) => void;
   setReactionsInList: (on: boolean) => void;
   setCompactMedia: (compact: boolean) => void;
+  setMessageInfoLayout: (layout: MessageInfoLayout) => void;
   setFetchLinkPreviews: (on: boolean) => void;
   setShortenLongTexts: (on: boolean) => void;
   setLongTextChars: (chars: number) => void;
@@ -474,6 +488,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       setReactionsInList: (reactionsInList) => setSettings((s) => ({ ...s, reactionsInList })),
       setFetchLinkPreviews: (fetchLinkPreviews) => setSettings((s) => ({ ...s, fetchLinkPreviews })),
       setCompactMedia: (compactMedia) => setSettings((s) => ({ ...s, compactMedia })),
+      setMessageInfoLayout: (messageInfoLayout) => setSettings((s) => ({ ...s, messageInfoLayout })),
       setShortenLongTexts: (shortenLongTexts) => setSettings((s) => ({ ...s, shortenLongTexts })),
       setLongTextChars: (chars) =>
         setSettings((s) => ({ ...s, longTextChars: clamp(chars, LONG_TEXT_CHARS.min, LONG_TEXT_CHARS.max) })),

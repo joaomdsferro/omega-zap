@@ -1,4 +1,6 @@
 export type {
+  MessageInfo,
+  Recipient,
   PinNote,
   Place,
   Poll,

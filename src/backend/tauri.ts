@@ -25,6 +25,7 @@ import type {
   MessageKind,
   OutgoingLink,
   GroupInfo,
+  MessageInfo,
   MemberChange,
   GroupRef,
   Person,
@@ -301,6 +302,13 @@ function wireMentions(text: string, mentions: Mention[] = []): { text: string; i
 }
 
 /** Real chats, served by the Rust side from a linked account's session. */
+interface RawMessageInfo {
+  sentMs: number;
+  isGroup: boolean;
+  status: DeliveryStatus | null;
+  recipients: { id: string; name: string; avatar: string | null; deliveredMs: number | null; readMs: number | null }[];
+}
+
 export class TauriBackend implements ChatBackend {
   readonly demo = false;
   private readonly prefix: string;
@@ -317,6 +325,7 @@ export class TauriBackend implements ChatBackend {
   pinnedMessages?: (chatId: string) => Promise<Pins>;
   pinMessage?: (chatId: string, messageId: string, secs: number | null) => Promise<void>;
   groupInfo?: (id: string) => Promise<GroupInfo>;
+  messageInfo?: (chatId: string, messageId: string) => Promise<MessageInfo | null>;
   completeHistory?: (chatId: string) => Promise<boolean>;
   editMessage?: (chatId: string, messageId: string, text: string) => Promise<Message>;
   votePoll?: (chatId: string, messageId: string, options: number[]) => Promise<Message>;
@@ -343,6 +352,25 @@ export class TauriBackend implements ChatBackend {
     this.invoke = (cmd, args, options) => invoke(cmd, args, { ...options, headers: { ...headers, ...(options?.headers as Record<string, string>) } });
     this.mediaUrl = async (chatId, messageId, index = 0) =>
       fileUrl(await this.invoke<string>(`${this.prefix}_fetch_media`, { chatId, messageId, index }), "media");
+    // Telegram keeps no receipts per person.
+    if (account !== "telegram") {
+      this.messageInfo = async (chatId, messageId) => {
+        const raw = await this.invoke<RawMessageInfo | null>(`${this.prefix}_message_info`, { chatId, messageId });
+        return raw && {
+          sentAt: raw.sentMs,
+          isGroup: raw.isGroup,
+          status: raw.status ?? undefined,
+          recipients: raw.recipients.map((r) => ({
+            id: r.id,
+            name: r.name,
+            avatarUrl: r.avatar ? fileUrl(r.avatar, "avatar") : undefined,
+            avatarHue: hueFor(r.id),
+            deliveredAt: r.deliveredMs ?? undefined,
+            readAt: r.readMs ?? undefined,
+          })),
+        };
+      };
+    }
     this.openMedia = async (chatId, messageId, index) => {
       await this.invoke(`${this.prefix}_open_media`, { chatId, messageId, index });
     };

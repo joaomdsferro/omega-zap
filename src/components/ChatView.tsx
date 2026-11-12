@@ -1,8 +1,10 @@
 import { pickFolder } from "../lib/files";
 import { isTauri } from "../lib/platform";
 import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Chat, Contact, GroupInfo as Group, GroupMember, MemberChange, Mention, Message, LinkPreview, OutgoingMedia, Person, PersonDetails, PinNote, Pins, StarredMessage, StickerLibrary, StickerShelf, TypingState, RequestAnswer, VoiceRecorder } from "../backend";
+import type { Chat, Contact, GroupInfo as Group, GroupMember, MessageInfo, MemberChange, Mention, Message, LinkPreview, OutgoingMedia, Person, PersonDetails, PinNote, Pins, StarredMessage, StickerLibrary, StickerShelf, TypingState, RequestAnswer, VoiceRecorder } from "../backend";
 import { ContactInfo } from "./ContactInfo";
+import { MessageInfoPanel } from "./MessageInfoPanel";
+import { useSettings } from "../settings/settings";
 import { GroupInfo } from "./GroupInfo";
 import { authorColor, hueFor, initialsFor } from "../lib/avatar";
 import { listenForFileDrops } from "../lib/dropped";
@@ -66,6 +68,8 @@ interface ChatViewProps {
   saveMedia?: (message: Message, index: number, dir?: string) => Promise<string>;
   /** Where to load the full-size picture of a message's link card from. */
   loadLinkThumbnail?: (message: Message) => Promise<string>;
+  /** Who got and read a message of ours, and when, when the account keeps it. */
+  loadMessageInfo?: (message: Message) => Promise<MessageInfo | null>;
   /** Reacts to a message, when the account supports it. */
   onReact?: (message: Message, emoji: string) => void;
   onStar?: (message: Message) => void;
@@ -133,7 +137,7 @@ interface ChatViewProps {
   pinsTick?: number;
 }
 
-export function ChatView({ chat, messages, subtitle, showAccount, canSend, cannotSendReason, onSend, onRetry, onDiscard, canAttach, onSendMedia, stickers, voice, onError, loadMedia, openMedia, saveMedia, loadLinkThumbnail, onReact, onStar, onForward, onDelete, onEdit, onVote, onMessageNumber, focusMessageId, onFocused, onLoadOlder, historyTick, searchMessages, completeHistory, loadPerson, loadPersonDetails, onMessagePerson, onOpenChatId, onStarred, onMuteChat, onSetDisappearing, onRespondRequest, onBlock, onClearChat, onDeleteChat, onExitGroup, onEditGroup, onChangeMembers, loadContacts, groupTick, onTyping, loadPinned, onPin, pinsTick, loadGroup, loadGroupDetails }: ChatViewProps) {
+export function ChatView({ chat, messages, subtitle, showAccount, canSend, cannotSendReason, onSend, onRetry, onDiscard, canAttach, onSendMedia, stickers, voice, onError, loadMedia, openMedia, saveMedia, loadLinkThumbnail, loadMessageInfo, onReact, onStar, onForward, onDelete, onEdit, onVote, onMessageNumber, focusMessageId, onFocused, onLoadOlder, historyTick, searchMessages, completeHistory, loadPerson, loadPersonDetails, onMessagePerson, onOpenChatId, onStarred, onMuteChat, onSetDisappearing, onRespondRequest, onBlock, onClearChat, onDeleteChat, onExitGroup, onEditGroup, onChangeMembers, loadContacts, groupTick, onTyping, loadPinned, onPin, pinsTick, loadGroup, loadGroupDetails }: ChatViewProps) {
   const [personId, setPersonId] = useState<string | null>(null);
   const closePerson = useCallback(() => setPersonId(null), []);
   const loadShownPerson = useCallback(() => loadPerson!(personId!), [loadPerson, personId]);
@@ -181,8 +185,14 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
     }
     return stranger;
   };
-  // Someone's contact info belongs to the chat it was opened from.
-  useEffect(() => setPersonId(null), [chat.id, chat.account]);
+  /** The message of ours whose info is open. */
+  const [infoId, setInfoId] = useState<string | null>(null);
+  // Someone's contact info, and a message's, belong to the chat it was opened from.
+  useEffect(() => {
+    setPersonId(null);
+    setInfoId(null);
+  }, [chat.id, chat.account]);
+  const { settings } = useSettings();
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -666,8 +676,11 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
   }, [saveMedia]);
 
   const messageActions = useMemo(() => {
-    if (!download && !stickerActions) return undefined;
+    if (!download && !stickerActions && !loadMessageInfo) return undefined;
     return (message: Message): MenuEntry[] => [
+      ...(loadMessageInfo && message.fromMe && !message.deleted
+        ? [{ label: "Info", icon: <InfoIcon size={20} />, onSelect: () => setInfoId(message.id) }]
+        : []),
       ...(download && attachmentCount(message)
         ? [
             { label: "Download", icon: <DownloadIcon size={20} />, onSelect: () => void download([message]) },
@@ -676,7 +689,15 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
         : []),
       ...(stickerActions?.(message) ?? []),
     ];
-  }, [download, stickerActions]);
+  }, [download, stickerActions, loadMessageInfo]);
+
+  const infoMessage = infoId ? messages.find((m) => m.id === infoId) : undefined;
+  const loadShownInfo = useMemo(
+    () => (infoMessage && loadMessageInfo ? () => loadMessageInfo(infoMessage) : undefined),
+    // Only the message it is for: the panel asks again when its ticks move.
+    [infoMessage?.id, loadMessageInfo],
+  );
+  const closeInfo = useCallback(() => setInfoId(null), []);
 
   const addPack = useMemo(() => {
     const add = stickers?.addSharedPack;
@@ -1114,6 +1135,17 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
                 }
               : undefined
           }
+        />
+      ) : null}
+
+      {infoMessage && loadShownInfo ? (
+        <MessageInfoPanel
+          key={infoMessage.id}
+          message={infoMessage}
+          account={chat.account}
+          load={loadShownInfo}
+          layout={settings.messageInfoLayout}
+          onClose={closeInfo}
         />
       ) : null}
 

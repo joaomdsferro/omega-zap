@@ -271,6 +271,25 @@ export interface GroupMember {
   about?: string;
 }
 
+/** One person a message of ours went to, and when they got and read it. */
+export interface Recipient {
+  id: string;
+  name: string;
+  avatarUrl?: string;
+  avatarHue: number;
+  deliveredAt?: number;
+  readAt?: number;
+}
+
+/** Who got and read a message of ours, for its info panel. */
+export interface MessageInfo {
+  sentAt: number;
+  isGroup: boolean;
+  status?: DeliveryStatus;
+  /** Those whose receipts came, then, in a group, the members still to get it. */
+  recipients: Recipient[];
+}
+
 /** A group's info. */
 export interface GroupInfo {
   id: string;
@@ -701,6 +720,8 @@ export interface ChatBackend {
   personDetails?(id: string): Promise<PersonDetails>;
   /** A group's info, from what this computer knows. */
   groupInfo?(id: string): Promise<GroupInfo>;
+  /** Who got and read a message of ours, and when; null for one that isn't ours. */
+  messageInfo?(chatId: string, messageId: string): Promise<MessageInfo | null>;
   /** A group's info fresh from the network: members, roles, description, full-size picture. */
   groupDetails?(id: string): Promise<GroupInfo>;
   /** Mutes a chat until `untilMs`, or for good without it, or unmutes it. */
