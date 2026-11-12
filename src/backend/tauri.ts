@@ -311,7 +311,7 @@ export class TauriBackend implements ChatBackend {
 
   mediaUrl?: (chatId: string, messageId: string, index?: number) => Promise<string>;
   openMedia?: (chatId: string, messageId: string, index: number) => Promise<void>;
-  saveMedia?: (chatId: string, messageId: string, index: number) => Promise<string>;
+  saveMedia?: (chatId: string, messageId: string, index: number, dir?: string) => Promise<string>;
   linkThumbnailUrl?: (chatId: string, messageId: string) => Promise<string>;
   lookupNumber?: (phone: string) => Promise<string | null>;
   pinnedMessages?: (chatId: string) => Promise<Pins>;
@@ -346,7 +346,7 @@ export class TauriBackend implements ChatBackend {
     this.openMedia = async (chatId, messageId, index) => {
       await this.invoke(`${this.prefix}_open_media`, { chatId, messageId, index });
     };
-    this.saveMedia = (chatId, messageId, index) => this.invoke<string>(`${this.prefix}_save_media`, { chatId, messageId, index });
+    this.saveMedia = (chatId, messageId, index, dir) => this.invoke<string>(`${this.prefix}_save_media`, { chatId, messageId, index, dir });
     this.editMessage = async (chatId, messageId, text) => {
       const args: Record<string, unknown> = { chatId, messageId, text };
       // Signal formats with ranges over the text rather than markers in it.

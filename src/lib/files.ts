@@ -18,6 +18,12 @@ let streamBase: Promise<string | null> | null = null;
  * serves them over loopback http (see `loopback.rs`): WebKitGTK's players take
  * no custom scheme, and play a `blob:` URL from corrupted data.
  */
+/** Asks where to save files; null when cancelled or outside the app. */
+export async function pickFolder(start?: string): Promise<string | null> {
+  if (!isTauri) return null;
+  return invoke<string | null>("pick_folder", { start: start ?? null });
+}
+
 export async function streamUrl(url: string): Promise<string | null> {
   if (!isTauri) return null;
   streamBase ??= invoke<string | null>("media_server").catch(() => null);

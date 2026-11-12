@@ -1,3 +1,5 @@
+import { pickFolder } from "../lib/files";
+import { isTauri } from "../lib/platform";
 import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Chat, Contact, GroupInfo as Group, GroupMember, MemberChange, Mention, Message, LinkPreview, OutgoingMedia, Person, PersonDetails, PinNote, Pins, StarredMessage, StickerLibrary, StickerShelf, TypingState, RequestAnswer, VoiceRecorder } from "../backend";
 import { ContactInfo } from "./ContactInfo";
@@ -20,7 +22,7 @@ import { canForward } from "./ForwardDialog";
 import { MessageBubble } from "./MessageBubble";
 import { PinnedBar } from "./PinnedBar";
 import { PinDialog } from "./PinDialog";
-import { BlockedIcon, CheckIcon, ChevronDownIcon, ClearIcon, CloseIcon, DownloadIcon, ExitIcon, ForwardIcon, InfoIcon, MoreIcon, MuteIcon, PinIcon, SelectIcon, StarIcon, TimerIcon, TrashIcon } from "./Icons";
+import { BlockedIcon, CheckIcon, ChevronDownIcon, ClearIcon, CloseIcon, DownloadIcon, ExitIcon, FolderIcon, ForwardIcon, InfoIcon, MoreIcon, MuteIcon, PinIcon, SelectIcon, StarIcon, TimerIcon, TrashIcon } from "./Icons";
 import { PopupMenu, type MenuEntry } from "./PopupMenu";
 import { ChatSearch, searchChat } from "./ChatSearch";
 import { searchWords } from "../lib/search";
@@ -60,8 +62,8 @@ interface ChatViewProps {
   loadMedia?: LoadMedia;
   /** Opens a document in the system's app for it. */
   openMedia?: (message: Message, index: number) => Promise<void>;
-  /** Saves an attachment in the Downloads folder and returns its path there. */
-  saveMedia?: (message: Message, index: number) => Promise<string>;
+  /** Saves an attachment in `dir`, or the Downloads folder, and returns its path there. */
+  saveMedia?: (message: Message, index: number, dir?: string) => Promise<string>;
   /** Where to load the full-size picture of a message's link card from. */
   loadLinkThumbnail?: (message: Message) => Promise<string>;
   /** Reacts to a message, when the account supports it. */
@@ -623,29 +625,42 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
     return () => clearTimeout(timer);
   }, [downloadNote]);
 
-  /** Saves every attachment of the messages in the Downloads folder, one after another. */
+  /**
+   * Saves every attachment of the messages, one after another: in the
+   * Downloads folder, or with `pick` in a folder asked for first.
+   */
   const download = useMemo(() => {
     if (!saveMedia) return undefined;
-    return async (list: Message[]) => {
+    return async (list: Message[], pick = false) => {
       const files = list.flatMap((m) => Array.from({ length: attachmentCount(m) }, (_, index) => ({ m, index })));
       if (!files.length) return;
+      let dir: string | undefined;
+      if (pick) {
+        const picked = await pickFolder(lastFolder).catch((e: unknown) => {
+          reportError.current?.(String(e));
+          return null;
+        });
+        if (!picked) return;
+        dir = lastFolder = picked;
+      }
+      const place = dir ? baseName(dir) || dir : "Downloads";
       const many = `${files.length} files`;
       setDownloadNote({ text: files.length === 1 ? "Downloading…" : `Downloading ${many}…`, done: false });
       const saved: string[] = [];
       let failure = "";
       for (const { m, index } of files) {
         try {
-          saved.push(await saveMedia(m, index));
+          saved.push(await saveMedia(m, index, dir));
         } catch (e) {
           failure = String(e);
         }
       }
       if (saved.length === files.length) {
-        const name = saved[0].slice(Math.max(saved[0].lastIndexOf("/"), saved[0].lastIndexOf("\\")) + 1);
-        setDownloadNote({ text: files.length === 1 ? `${name} saved to Downloads` : `${many} saved to Downloads`, done: true });
+        const name = baseName(saved[0]);
+        setDownloadNote({ text: files.length === 1 ? `${name} saved to ${place}` : `${many} saved to ${place}`, done: true });
       } else {
         setDownloadNote(null);
-        reportError.current?.(saved.length ? `${saved.length} of ${many} saved to Downloads. ${failure}` : failure);
+        reportError.current?.(saved.length ? `${saved.length} of ${many} saved to ${place}. ${failure}` : failure);
       }
     };
   }, [saveMedia]);
@@ -654,7 +669,10 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
     if (!download && !stickerActions) return undefined;
     return (message: Message): MenuEntry[] => [
       ...(download && attachmentCount(message)
-        ? [{ label: "Download", icon: <DownloadIcon size={20} />, onSelect: () => void download([message]) }]
+        ? [
+            { label: "Download", icon: <DownloadIcon size={20} />, onSelect: () => void download([message]) },
+            ...(isTauri ? [{ label: "Save to folder…", icon: <FolderIcon size={20} />, onSelect: () => void download([message], true) }] : []),
+          ]
         : []),
       ...(stickerActions?.(message) ?? []),
     ];
@@ -1152,6 +1170,14 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
                 }
               : undefined
           }
+          onSaveTo={
+            download && isTauri && chosen.some((m) => attachmentCount(m) > 0)
+              ? () => {
+                  void download(chosen, true);
+                  stopSelecting();
+                }
+              : undefined
+          }
           onClose={stopSelecting}
         />
       ) : null}
@@ -1292,11 +1318,13 @@ interface SelectionBarProps {
   forwardNote?: string;
   /** Saves the picked messages' files in the Downloads folder. */
   onDownload?: () => void;
+  /** Saves them in a folder asked for first; only in the app. */
+  onSaveTo?: () => void;
   onClose: () => void;
 }
 
 /** Takes the composer's place while messages are being selected. */
-function SelectionBar({ count, starred, onStar, onDelete, onForward, forwardNote, onDownload, onClose }: SelectionBarProps) {
+function SelectionBar({ count, starred, onStar, onDelete, onForward, forwardNote, onDownload, onSaveTo, onClose }: SelectionBarProps) {
   const button =
     "flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-(--icon) hover:bg-(--hover-bg) disabled:opacity-40 disabled:hover:bg-transparent";
   return (
@@ -1316,11 +1344,24 @@ function SelectionBar({ count, starred, onStar, onDelete, onForward, forwardNote
       <button type="button" onClick={onDownload} disabled={!onDownload} aria-label="Download" title={onDownload ? "Download to the Downloads folder" : "No files to download"} className={button}>
         <DownloadIcon size={22} />
       </button>
+      {isTauri ? (
+        <button type="button" onClick={onSaveTo} disabled={!onSaveTo} aria-label="Save to folder" title={onSaveTo ? "Save to folder…" : "No files to save"} className={button}>
+          <FolderIcon size={22} />
+        </button>
+      ) : null}
       <button type="button" onClick={onForward} disabled={!onForward} aria-label="Forward" title={forwardNote ?? "Forward"} className={button}>
         <ForwardIcon size={22} />
       </button>
     </div>
   );
+}
+
+/** The folder last picked for saving, offered first the next time. */
+let lastFolder: string | undefined;
+
+/** The last part of a path. */
+function baseName(path: string) {
+  return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
 }
 
 /** How many files a message carries that can be saved. */

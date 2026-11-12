@@ -274,6 +274,7 @@ pub fn run() {
         // the background, instead of fighting it over the sessions.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::bring_up(app)))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(notify::Shown::default())
         .manage(dropped::Dropped::default())
         .manage(voice::Recorder::default())
@@ -365,6 +366,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             dropped::read_dropped_file,
             loopback::media_server,
+            account::pick_folder,
             wa::commands::wa_status,
             wa::commands::wa_start_linking,
             wa::commands::wa_cancel_linking,

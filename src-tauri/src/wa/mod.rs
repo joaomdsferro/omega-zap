@@ -1208,11 +1208,11 @@ impl WaManager {
             .map_err(|e| format!("The file could not be opened: {e}"))
     }
 
-    /// Downloads a message's file if needed and saves a copy in the Downloads
-    /// folder, returning where it went.
-    pub async fn save_media(&self, chat_id: &str, message_id: &str) -> Result<String, String> {
+    /// Downloads a message's file if needed and saves a copy in `dir` or the
+    /// Downloads folder, returning where it went.
+    pub async fn save_media(&self, chat_id: &str, message_id: &str, dir: Option<&str>) -> Result<String, String> {
         let name = self.fetch_media(chat_id, message_id).await?;
-        crate::account::save_to_downloads(&self.app, &self.dir.join(MEDIA_DIR).join(&name))
+        crate::account::save_to_downloads(&self.app, &self.dir.join(MEDIA_DIR).join(&name), dir)
     }
 
     /// Asks the phone that sent a message to put its file back on the CDN,

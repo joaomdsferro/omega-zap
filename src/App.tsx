@@ -858,7 +858,7 @@ function Shell() {
 
   const saveMedia = useMemo(() => {
     const save = selectedBackend?.saveMedia;
-    return save ? (message: Message, index: number) => save(message.chatId, message.id, index) : undefined;
+    return save ? (message: Message, index: number, dir?: string) => save(message.chatId, message.id, index, dir) : undefined;
   }, [selectedBackend]);
 
   const loadLinkThumbnail = useMemo(() => {

@@ -6,15 +6,18 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
-/// Saves a decrypted copy of a downloaded file in the Downloads folder, as
-/// WhatsApp and Signal do, and returns where it went.
-pub fn save_to_downloads(app: &tauri::AppHandle, src: &Path) -> Result<String, String> {
+/// Saves a decrypted copy of a downloaded file in `dir`, or the Downloads
+/// folder as WhatsApp and Signal do, and returns where it went.
+pub fn save_to_downloads(app: &tauri::AppHandle, src: &Path, dir: Option<&str>) -> Result<String, String> {
     use tauri::Manager;
-    let dir = app
-        .path()
-        .download_dir()
-        .or_else(|_| app.path().home_dir())
-        .map_err(|e| format!("No Downloads folder: {e}"))?;
+    let dir = match dir {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => app
+            .path()
+            .download_dir()
+            .or_else(|_| app.path().home_dir())
+            .map_err(|e| format!("No Downloads folder: {e}"))?,
+    };
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     crate::vault::get()
         .save_copy(src, &dir, &name)
@@ -241,4 +244,20 @@ pub fn outgoing_file(request: &tauri::ipc::Request<'_>) -> Result<(OutgoingFile,
         return Err(format!("The file is larger than {} MB.", MAX_SEND_BYTES / 1024 / 1024));
     }
     Ok((file, bytes.clone()))
+}
+
+/// Asks where to save files, starting in `start` when given. None when the
+/// choice is cancelled.
+#[tauri::command]
+pub async fn pick_folder(app: tauri::AppHandle, start: Option<String>) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut dialog = app.dialog().file().set_title("Save to folder");
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    let (done, picked) = tokio::sync::oneshot::channel();
+    dialog.pick_folder(move |folder| {
+        let _ = done.send(folder.and_then(|f| f.into_path().ok()).map(|p| p.to_string_lossy().into_owned()));
+    });
+    picked.await.ok().flatten()
 }

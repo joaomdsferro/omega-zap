@@ -249,8 +249,8 @@ pub async fn wa_open_media(mgr: Mgr<'_>, chat_id: String, message_id: String) ->
 }
 
 #[tauri::command]
-pub async fn wa_save_media(mgr: Mgr<'_>, chat_id: String, message_id: String) -> Result<String, String> {
-    mgr.save_media(&chat_id, &message_id).await
+pub async fn wa_save_media(mgr: Mgr<'_>, chat_id: String, message_id: String, dir: Option<String>) -> Result<String, String> {
+    mgr.save_media(&chat_id, &message_id, dir.as_deref()).await
 }
 
 #[tauri::command]

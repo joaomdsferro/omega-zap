@@ -152,8 +152,9 @@ pub async fn signal_save_media(
     chat_id: String,
     message_id: String,
     index: Option<usize>,
+    dir: Option<String>,
 ) -> Result<String, String> {
-    mgr.save_media(&chat_id, &message_id, index.unwrap_or(0)).await
+    mgr.save_media(&chat_id, &message_id, index.unwrap_or(0), dir.as_deref()).await
 }
 
 #[tauri::command]

@@ -63,6 +63,7 @@ grammers-session = { version = "=0.10.0", default-features = false, features = [
 glass_pumpkin = "=2.0.0-rc0"
 cpal = { version = "0.18", features = ["pulseaudio"] }
 opus = "0.4"
+tauri-plugin-dialog = "2"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Keeps the storage key in the desktop's keyring (KWallet, GNOME Keyring).
