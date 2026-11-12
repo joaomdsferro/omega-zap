@@ -21,6 +21,9 @@ use crate::{Body, Scheme, byte_range, find_file, mime_of};
 /// `http://127.0.0.1:<port>/<token>/`, once the server is up.
 static BASE: OnceLock<String> = OnceLock::new();
 
+// The page also fetches voice notes to draw their waveform, which needs CORS;
+// the random token keeps other origins out all the same.
+
 /// How much is read and sent at a time.
 const CHUNK: usize = 256 * 1024;
 
@@ -103,7 +106,8 @@ fn answer(stream: TcpStream, dir: &Path, token: &str) -> std::io::Result<()> {
     };
     let mut head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n",
+         Cache-Control: no-store\r\nConnection: close\r\n\
+         Access-Control-Allow-Origin: *\r\n",
         end - start
     );
     if status.starts_with("206") {
