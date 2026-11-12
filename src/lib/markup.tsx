@@ -31,8 +31,10 @@ const MARKS: Record<string, number> = { "*": BOLD, _: ITALIC, "~": STRIKE, "`": 
 const WORD = /[\p{L}\p{N}]/u;
 const SPACE = /\s/;
 
-/** Splits text into runs, every character in exactly one, in order. `links` are words that link elsewhere. */
-export function tokenize(text: string, links: TextLink[] = []): Run[] {
+/** Splits text into runs, every character in exactly one, in order. `links` are words that link elsewhere.
+ * `editing` lets `inline code` close after a space, so a command being typed
+ * keeps its look at each space; `tidyCode` moves that space out before it is sent. */
+export function tokenize(text: string, links: TextLink[] = [], editing = false): Run[] {
   const named = links
     .filter((l) => /^https?:\/\//i.test(l.url) && l.start >= 0 && l.length > 0 && l.start < text.length)
     .map((l) => [l.start, Math.min(text.length, l.start + l.length), l.url] as const)
@@ -70,7 +72,8 @@ export function tokenize(text: string, links: TextLink[] = []): Run[] {
       const c = text[at];
       if (c === "\n") return -1;
       if (c !== mark || inUrl(at)) continue;
-      if (!SPACE.test(text[at - 1]) && (at + 1 >= text.length || !WORD.test(text[at + 1]))) return at;
+      const after = editing && mark === "`" ? true : !SPACE.test(text[at - 1]);
+      if (after && (at + 1 >= text.length || !WORD.test(text[at + 1]))) return at;
     }
     return -1;
   }
@@ -455,7 +458,7 @@ export function mentionSpans(text: string, mentions: string[]): { start: number;
 export function editorHtml(text: string, emojiSize = 20, mentions: string[] = []): string {
   const spans = mentions.length ? mentionSpans(text, mentions) : [];
   let html = "";
-  for (const run of tokenize(text)) {
+  for (const run of tokenize(text, [], true)) {
     const classes = [styleClass(run.styles)];
     if (run.kind === "marker") classes.push("composer-marker");
     if (run.kind === "link") classes.push("text-(--accent)");
@@ -476,6 +479,28 @@ export function editorHtml(text: string, emojiSize = 20, mentions: string[] = []
   // A line break at the very end only takes up a line with something after it.
   if (text.endsWith("\n")) html += "<br data-end>";
   return html;
+}
+
+/**
+ * The text as WhatsApp reads it: spaces at the end of `inline code`, which
+ * the composer allows while typing, go after its closing mark ("`ls `" →
+ * "`ls` "), or the phone would show the marks instead of code.
+ */
+export function tidyCode(text: string): string {
+  const runs = tokenize(text, [], true);
+  let out = "";
+  runs.forEach((run, index) => {
+    const before = runs[index - 1];
+    if (run.kind === "marker" && run.text === "`" && before?.kind === "text" && before.styles & CODE) {
+      const trail = /\s+$/.exec(out)?.[0] ?? "";
+      // A space already after the mark makes the moved one a second.
+      const spaced = /^\s/.test(runs[index + 1]?.text ?? "");
+      out = out.slice(0, out.length - trail.length) + "`" + (spaced ? "" : trail);
+      return;
+    }
+    out += run.text;
+  });
+  return out;
 }
 
 /** Not worth a "Read more" for the last few words. */

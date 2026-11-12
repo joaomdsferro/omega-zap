@@ -6,7 +6,7 @@ import { emojiForShortcode, emoticonAtEnd, searchEmoji } from "../lib/emojiSearc
 import { SHORTCUTS, matches } from "../lib/shortcuts";
 import { formatFileSize, formatVoiceDuration } from "../lib/format";
 import { URL_PATTERN, fetchLinkPreview } from "../lib/links";
-import { EVERYONE, FormattedLine, mentionSpans } from "../lib/markup";
+import { EVERYONE, FormattedLine, mentionSpans, tidyCode } from "../lib/markup";
 import { useSettings } from "../settings/settings";
 import { FormatChips, SelectionBar } from "./FormatBar";
 import { CloseIcon, FileIcon, FormatIcon, MicIcon, PauseIcon, PlayIcon, PlusIcon, SendIcon, SmileIcon, TrashIcon } from "./Icons";
@@ -697,7 +697,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
   const linkCard = typed.url && typed.url !== hiddenLink && (typed.loading || typed.preview) ? typed : null;
 
   async function submit() {
-    const value = textNow.current.trim();
+    const value = tidyCode(textNow.current).trim();
     // While files go, Enter sends the text on its own, after them.
     const withFiles = files.length > 0 && !sending;
     if ((!value && !withFiles) || disabled) return;
