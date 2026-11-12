@@ -2863,7 +2863,7 @@ impl ChatStore {
 
     /// Like [`Self::apply_receipt`], for receipts that don't say which chat
     /// the messages are in.
-    pub fn apply_receipt_anywhere(&mut self, ids: &[String], delivery: Delivery) -> Vec<MessageDto> {
+    pub fn apply_receipt_anywhere(&mut self, ids: &[String], delivery: Delivery, reader: Option<&str>) -> Vec<MessageDto> {
         let chats: Vec<String> = self
             .chats
             .iter()
@@ -2872,7 +2872,7 @@ impl ChatStore {
             .collect();
         chats
             .iter()
-            .flat_map(|chat| self.apply_receipt(chat, ids, delivery, None))
+            .flat_map(|chat| self.apply_receipt(chat, ids, delivery, reader))
             .collect()
     }
 
@@ -4197,10 +4197,26 @@ mod tests {
         store.ingest(message, false);
         store.ingest(incoming("someone", "8", 8, true), false);
 
-        let changed = store.apply_receipt_anywhere(&["8".into()], Delivery::Read);
+        let changed = store.apply_receipt_anywhere(&["8".into()], Delivery::Read, None);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].chat_id, "someone");
         assert_eq!(store.list_chats().iter().find(|c| c.id == "g.ab").unwrap().name, "Crew");
+    }
+
+    #[test]
+    fn a_group_message_is_read_once_every_member_read_it() {
+        let mut store = ChatStore::default();
+        store.set_own_ids(vec!["me".to_string()]);
+        let member = |id: &str| GroupMember { id: id.into(), pn: None, lid: None, admin: false, super_admin: false };
+        let mut message = incoming("g.ab", "7", 7, true);
+        message.is_group = true;
+        store.ingest(message, false);
+        store.set_group_participants("g.ab", &[member("me"), member("ana"), member("rui")]);
+
+        let changed = store.apply_receipt_anywhere(&["7".into()], Delivery::Read, Some("ana"));
+        assert_eq!(changed[0].status, Some(Delivery::Delivered));
+        let changed = store.apply_receipt_anywhere(&["7".into()], Delivery::Read, Some("rui"));
+        assert_eq!(changed[0].status, Some(Delivery::Read));
     }
 
     #[test]

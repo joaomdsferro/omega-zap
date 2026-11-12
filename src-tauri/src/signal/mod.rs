@@ -124,7 +124,13 @@ enum BridgeEvent {
         history: bool,
     },
     History { state: String, percent: Option<u32>, error: Option<String> },
-    Receipt { ids: Vec<String>, delivery: Delivery },
+    Receipt {
+        ids: Vec<String>,
+        delivery: Delivery,
+        /// Who sent it; missing from bridges built before it was named.
+        #[serde(default)]
+        sender: Option<String>,
+    },
     /// Messages that were read on another of our devices.
     Read { messages: Vec<ReadRef> },
     Delete {
@@ -198,7 +204,8 @@ pub struct SignalManager {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Option<String>, String>>>>,
     /// Receipts for messages of ours not stored yet: a group send goes to
     /// each member in turn, and the first can answer before it is done.
-    early_receipts: Mutex<HashMap<String, Delivery>>,
+    /// Each is kept with who sent it, so a group's are still counted per person.
+    early_receipts: Mutex<HashMap<String, Vec<(Delivery, Option<String>)>>>,
     /// Read receipts for chats read while Signal was offline, as (messages,
     /// quiet). Sent once it connects, or the phone and the senders never learn.
     unsent_reads: Mutex<Vec<(Vec<serde_json::Value>, bool)>>,
@@ -1404,10 +1411,10 @@ impl SignalManager {
             .ingest(incoming, false)
             .ok_or("The message was sent but could not be shown.")?;
         let id = ts.to_string();
-        if let Some(delivery) = lock(&self.early_receipts).remove(&id)
-            && let Some(updated) = store.apply_receipt(chat_id, &[id], delivery, None).pop()
-        {
-            dto = updated;
+        for (delivery, reader) in lock(&self.early_receipts).remove(&id).unwrap_or_default() {
+            if let Some(updated) = store.apply_receipt(chat_id, std::slice::from_ref(&id), delivery, reader.as_deref()).pop() {
+                dto = updated;
+            }
         }
         drop(store);
         self.expiry.notify_one();
@@ -1774,7 +1781,7 @@ impl SignalManager {
                     s.notice = error;
                 }
             }),
-            BridgeEvent::Receipt { ids, delivery } => {
+            BridgeEvent::Receipt { ids, delivery, sender } => {
                 let changed = {
                     let store = lock(&self.store);
                     let unknown: Vec<&String> = ids.iter().filter(|id| store.chat_of(id).is_none()).collect();
@@ -1784,12 +1791,11 @@ impl SignalManager {
                             early.clear();
                         }
                         for id in unknown {
-                            let kept = early.entry(id.clone()).or_insert(delivery);
-                            *kept = (*kept).max(delivery);
+                            early.entry(id.clone()).or_default().push((delivery, sender.clone()));
                         }
                     }
                     drop(store);
-                    lock(&self.store).apply_receipt_anywhere(&ids, delivery)
+                    lock(&self.store).apply_receipt_anywhere(&ids, delivery, sender.as_deref())
                 };
                 if !changed.is_empty() {
                     for dto in changed {

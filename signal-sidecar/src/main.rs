@@ -379,7 +379,8 @@ enum Event {
     /// Progress of the history import: `waiting` for the phone's upload,
     /// `importing`, `done` or `failed`.
     History { state: &'static str, percent: Option<u32>, error: Option<String> },
-    Receipt { ids: Vec<String>, delivery: &'static str },
+    /// `sender` is who got or read them, so a group's are counted per person.
+    Receipt { ids: Vec<String>, delivery: &'static str, sender: String },
     /// Messages that were read on another of our devices.
     Read { messages: Vec<ReadRef> },
     /// Someone started or stopped typing. Signal's apps forget a start after
@@ -1096,6 +1097,7 @@ impl Receiver {
                 emit(Event::Receipt {
                     ids: timestamp.iter().map(u64::to_string).collect(),
                     delivery,
+                    sender: content.metadata.sender.raw_uuid().to_string(),
                 });
             }
             _ => {}
