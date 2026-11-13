@@ -2192,7 +2192,10 @@ impl WaManager {
         tauri::async_runtime::spawn(async move {
             let metadata = match client.groups().fetch_metadata(&group).await {
                 Ok(metadata) => metadata,
-                Err(e) => return log::warn!("whatsapp: group size lookup failed: {e}"),
+                Err(e) => {
+                    lock(&mgr.store).release_member_check(&group.to_non_ad_string());
+                    return log::warn!("whatsapp: group size lookup failed: {e}");
+                }
             };
             if mgr.generation.load(Ordering::SeqCst) != generation {
                 return;

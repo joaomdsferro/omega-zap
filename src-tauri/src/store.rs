@@ -2938,6 +2938,15 @@ impl ChatStore {
         }
     }
 
+    /// Undoes [`Self::claim_member_check`] after a lookup that failed, so the
+    /// next read receipt tries again instead of waiting out the TTL.
+    pub fn release_member_check(&mut self, chat: &str) {
+        let chat_id = self.canonical(chat);
+        if let Some(stored) = self.chats.get_mut(&chat_id) {
+            stored.members_checked_ms = 0;
+        }
+    }
+
     /// Records how many people are in a group, us included. Returns the
     /// messages that everyone turns out to have read.
     pub fn set_group_members(&mut self, chat: &str, members: u32) -> Vec<MessageDto> {
