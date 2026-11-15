@@ -131,9 +131,14 @@ pub fn tg_starred(mgr: Mgr<'_>) -> Vec<StarredDto> {
     mgr.starred()
 }
 
+/// Off the main thread: a short query scans the whole history database,
+/// which would freeze the window, the more so while a reconnect is saving to it.
 #[tauri::command]
-pub fn tg_search(mgr: Mgr<'_>, query: String, chat_id: Option<String>) -> Vec<StarredDto> {
-    mgr.search(&query, chat_id.as_deref())
+pub async fn tg_search(mgr: Mgr<'_>, query: String, chat_id: Option<String>) -> Result<Vec<StarredDto>, String> {
+    let mgr = mgr.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.search(&query, chat_id.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
