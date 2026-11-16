@@ -21,6 +21,7 @@ import type {
   CustomList,
   DeliveryStatus,
   Mention,
+  TextLink,
   Message,
   MessageKind,
   OutgoingLink,
@@ -99,6 +100,7 @@ interface RawMessage {
   waveform?: number[];
   replyTo: { author: string; fromMe: boolean; id: string | null; text: string } | null;
   mentions: Mention[];
+  textLinks?: TextLink[];
   authorId: string | null;
   status: DeliveryStatus | null;
   hasMedia: boolean;
@@ -236,6 +238,7 @@ function toMessage(raw: RawMessage): Message {
     voiceSeconds: raw.voiceSeconds ?? undefined,
     waveform: raw.waveform?.length ? raw.waveform : undefined,
     mentions: raw.mentions?.length ? raw.mentions : undefined,
+    textLinks: raw.textLinks?.length ? raw.textLinks : undefined,
     authorId: raw.authorId ?? undefined,
     replyTo: raw.replyTo ? { author: raw.replyTo.author, fromMe: raw.replyTo.fromMe, id: raw.replyTo.id ?? undefined, text: raw.replyTo.text } : undefined,
     status: raw.status ?? undefined,
