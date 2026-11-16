@@ -695,6 +695,9 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
             className={[
               "absolute top-0.5 right-0.5 z-[1] flex h-6 w-9 items-start justify-end rounded-tr-[7.5px] pt-0.5 pr-1 text-(--bubble-meta) transition-opacity group-hover/bubble:opacity-100 focus-visible:opacity-100",
               menu ? "opacity-100" : "opacity-0",
+              // While text is being selected (mouse held down elsewhere in the
+              // bubble) it steps aside, so the drag reaches the words under it.
+              menu ? "" : "group-active/bubble:not-active:pointer-events-none group-active/bubble:not-active:opacity-0",
             ].join(" ")}
             style={{
               background: `radial-gradient(at top right, ${mine ? "var(--bubble-out)" : "var(--bubble-in)"} 60%, transparent 80%)`,
