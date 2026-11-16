@@ -179,6 +179,8 @@ enum BridgeEvent {
 struct Bridge {
     child: Child,
     stdin: ChildStdin,
+    /// Reads the bridge's events until its output ends.
+    reader: tauri::async_runtime::JoinHandle<()>,
 }
 
 pub struct SignalManager {
@@ -567,10 +569,8 @@ impl SignalManager {
                 .await
                 .map_err(|e| format!("Could not talk to the Signal bridge: {e}"))?;
         }
-        *slot = Some(Bridge { child, stdin });
-
         let mgr = self.clone();
-        tauri::async_runtime::spawn(async move {
+        let reader = tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if mgr.generation.load(Ordering::SeqCst) != generation {
@@ -586,7 +586,18 @@ impl SignalManager {
             }
             mgr.bridge_exited(generation).await;
         });
+        *slot = Some(Bridge { child, stdin, reader });
         Ok(())
+    }
+
+    /// Lets the bridge stop before the app quits and reads what it still had
+    /// to say, so nothing it took from Signal is missing from the last save.
+    pub async fn stop_for_exit(&self) {
+        let Some(Bridge { mut child, stdin, reader }) = self.bridge.lock().await.take() else { return };
+        // The bridge stops at the end of its input.
+        drop(stdin);
+        let _ = child.wait().await;
+        let _ = reader.await;
     }
 
     async fn stop_bridge(&self) {

@@ -566,9 +566,14 @@ pub fn run() {
                     }
                 }
                 if let Some(manager) = app.try_state::<Arc<signal::SignalManager>>() {
+                    let stop = tokio::time::timeout(std::time::Duration::from_secs(3), manager.stop_for_exit());
+                    if tauri::async_runtime::block_on(stop).is_err() {
+                        log::warn!("signal: the bridge was still running at quit; saving anyway");
+                    }
                     manager.save_now();
                 }
                 if let Some(manager) = app.try_state::<Arc<telegram::TgManager>>() {
+                    manager.stop_for_exit();
                     manager.save_now();
                 }
                 vault::clear_runtime_dir();

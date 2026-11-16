@@ -219,6 +219,12 @@ impl TgManager {
         self.wake.notify_one();
     }
 
+    /// Ends the connection before the app quits, so no update is taken (and
+    /// marked as seen in the session) after the last save.
+    pub fn stop_for_exit(&self) {
+        self.disconnect();
+    }
+
     pub fn save_now(&self) {
         if let Some(session) = lock(&self.session).as_ref() {
             session.save();
