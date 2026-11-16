@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import type { LibraryInfo, LibrarySticker, NetworkPack, StickerNetwork, StickerPack, StickerShelf } from "../backend";
 import { formatFileSize } from "../lib/format";
+import { useLibrary, useNetworkPacks, useShelfUrl } from "../lib/useStickers";
 import { GifVideo, useNear } from "./Attachments";
 import { ClockIcon, CopyIcon, EditIcon, GifIcon, PlusIcon, SearchIcon, StarIcon, StickerIcon, TrashIcon } from "./Icons";
-import { AddStickers, NameInput, StickerImage, useLibrary, useNetworkPacks, useShelfUrl } from "./MediaPanel";
+import { AddStickers, NameInput, StickerImage } from "./MediaPanel";
 import { PopupMenu, type MenuEntry } from "./PopupMenu";
 
 interface StickerManagerProps {
