@@ -22,7 +22,7 @@ serde_json = "1"
 # enables `simd`, which needs nightly Rust, and predates the gzip snapshot
 # recovery for app-state collections whose snapshot MAC never validates (#1698).
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "3e3abeb2e1e2b4ac720bf0236b7d14d88dea0641", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native"] }
-tokio = { version = "1", features = ["time", "process", "io-util", "sync"] }
+tokio = { version = "1", features = ["time", "process", "io-util", "sync", "signal"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 log = "0.4"
 base64 = "0.23"

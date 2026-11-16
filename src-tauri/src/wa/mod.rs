@@ -431,6 +431,12 @@ impl WaManager {
         self.wake.notify_one();
     }
 
+    /// Ends the connection before the app quits, so nothing arrives (and
+    /// gets confirmed to WhatsApp) after the last save.
+    pub async fn stop_for_exit(&self) {
+        self.stop_bot().await;
+    }
+
     pub fn save_now(&self) {
         if !self.is_linked() {
             return;

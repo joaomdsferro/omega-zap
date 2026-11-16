@@ -293,6 +293,7 @@ pub fn run() {
             serve_off_main(ctx.app_handle(), Scheme::Media, request, responder)
         })
         .setup(|app| {
+            quit_on_signals(app.handle().clone());
             let dir = app.path().app_data_dir()?;
             if let Err(e) = vault::open(&dir) {
                 log::error!("{e}");
@@ -550,7 +551,17 @@ pub fn run() {
             }
             if let tauri::RunEvent::Exit = event {
                 if let Some(accounts) = app.try_state::<wa::WaAccounts>() {
-                    for manager in accounts.all() {
+                    // Stop the connections before the last save: a message
+                    // that came in after it would be confirmed to WhatsApp,
+                    // so never sent again, yet never written here.
+                    let managers = accounts.all();
+                    tauri::async_runtime::block_on(async {
+                        let stops = futures::future::join_all(managers.iter().map(|m| m.stop_for_exit()));
+                        if tokio::time::timeout(std::time::Duration::from_secs(3), stops).await.is_err() {
+                            log::warn!("whatsapp: connections still open at quit; saving anyway");
+                        }
+                    });
+                    for manager in managers {
                         manager.save_now();
                     }
                 }
@@ -563,6 +574,28 @@ pub fn run() {
                 vault::clear_runtime_dir();
             }
         });
+}
+
+/// A kill, Ctrl+C in a terminal or the session ending quits like Quit does,
+/// so what arrived since the last save is written first.
+fn quit_on_signals(app: tauri::AppHandle) {
+    #[cfg(unix)]
+    tauri::async_runtime::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))
+        else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+        app.exit(0);
+    });
+    #[cfg(not(unix))]
+    let _ = app;
 }
 
 #[cfg(test)]
