@@ -1299,7 +1299,9 @@ impl WaManager {
     /// Opens a vote on a poll with the poll's secret and records it.
     /// Returns the poll's message when it changed.
     async fn open_vote(&self, client: &Client, chat: &str, voter: &str, vote: convert::SealedVote) -> Option<MessageDto> {
-        let Some((options, _, secret, _)) = lock(&self.store).poll_of(chat, &vote.target) else {
+        // The poll's author as kept here: the vote's own key says `from_me` from
+        // the voter's side, so someone voting on their own poll would read as us.
+        let Some((options, _, secret, creator)) = lock(&self.store).poll_of(chat, &vote.target) else {
             log::info!("whatsapp: a vote on a poll not kept here was skipped");
             return None;
         };
@@ -1307,7 +1309,7 @@ impl WaManager {
             log::info!("whatsapp: a vote on a poll without its secret was skipped");
             return None;
         };
-        let creator = match &vote.creator {
+        let creator = match &creator {
             Some(creator) => creator.parse::<Jid>().ok()?,
             None => client.pn()?.to_non_ad(),
         };

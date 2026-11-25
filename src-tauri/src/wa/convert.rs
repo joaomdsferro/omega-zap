@@ -350,8 +350,6 @@ pub(crate) fn parse_vcard(vcard: &str) -> (Option<String>, Vec<CardPhone>) {
 pub struct SealedVote {
     /// The poll.
     pub target: String,
-    /// Who made the poll, as the vote names it: `None` for us.
-    pub creator: Option<String>,
     pub payload: Vec<u8>,
     pub iv: Vec<u8>,
     pub at_ms: i64,
@@ -364,7 +362,6 @@ pub fn poll_vote(message: &wa::Message, sent_ms: i64) -> Option<SealedVote> {
     let vote = update.vote.as_option()?;
     Some(SealedVote {
         target: key.id.clone()?,
-        creator: if key.from_me == Some(true) { None } else { key.participant.clone().or_else(|| key.remote_jid.clone()) },
         payload: vote.enc_payload.clone()?,
         iv: vote.enc_iv.clone()?,
         at_ms: update.sender_timestamp_ms.filter(|t| *t > 0).unwrap_or(sent_ms),
