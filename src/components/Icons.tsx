@@ -560,6 +560,14 @@ export const StrikeIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** An eye struck through: text hidden as a spoiler. */
+export const SpoilerIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 12s3.3-6 9-6c1.6 0 3 .5 4.2 1.2M21 12s-3.3 6-9 6c-1.6 0-3-.5-4.2-1.2" />
+    <path d="M9.9 14.1A3 3 0 0 1 14.1 9.9M4 20 20 4" />
+  </Svg>
+);
+
 export const CodeIcon = (p: IconProps) => (
   <Svg strokeWidth={2} {...p}>
     <path d="M9 8l-4 4 4 4M15 8l4 4-4 4" />

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import type { Chat } from "../backend";
 import { formatListTime } from "../lib/format";
-import { ACCOUNTS } from "../accounts/accounts";
+import { ACCOUNTS, hasSpoilers } from "../accounts/accounts";
 import { AccountBadge } from "./AccountBadge";
 import { Avatar } from "./Avatar";
 import { FormattedLine } from "../lib/markup";
@@ -133,7 +133,7 @@ const ChatRow = memo(function ChatRow({
                 <p className="min-w-0 flex-1 truncate text-[14px] leading-5 font-semibold text-(--accent)">{chat.typing}</p>
               </>
             ) : reaction ? (
-              <p className="min-w-0 flex-1 truncate text-[14px] leading-5"><FormattedLine text={reaction} emojiSize={18} /></p>
+              <p className="min-w-0 flex-1 truncate text-[14px] leading-5"><FormattedLine text={reaction} emojiSize={18} spoilers={hasSpoilers(chat.account)} /></p>
             ) : (
               <>
                 {chat.lastFromMe ? (
@@ -141,7 +141,7 @@ const ChatRow = memo(function ChatRow({
                     <Ticks status={chat.lastStatus} account={chat.account} />
                   </span>
                 ) : null}
-                <p className="min-w-0 flex-1 truncate text-[14px] leading-5"><FormattedLine text={chat.lastMessage ?? ""} emojiSize={18} /></p>
+                <p className="min-w-0 flex-1 truncate text-[14px] leading-5"><FormattedLine text={chat.lastMessage ?? ""} emojiSize={18} spoilers={hasSpoilers(chat.account)} /></p>
               </>
             )}
             {chat.muted ? <MuteIcon size={16} aria-label="Muted" /> : null}

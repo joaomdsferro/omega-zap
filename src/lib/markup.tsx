@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import type { Mention, TextLink } from "../backend/types";
 import { emojiImage, withEmoji } from "./emoji";
@@ -7,6 +8,8 @@ import { ranges } from "./search";
 // WhatsApp's formatting, which the composer also shows as it is typed:
 // *bold*, _italic_, ~strikethrough~, `inline code`, ```monospace```, and,
 // at the start of a line, "> " quotes, "- " or "* " bullets and "1. " lists.
+// Signal adds ||spoilers||, read only where `spoilers` is set, since on
+// WhatsApp those bars are just text.
 
 export const BOLD = 1;
 export const ITALIC = 2;
@@ -15,6 +18,8 @@ export const STRIKE = 4;
 export const CODE = 8;
 /** ```monospace```, which can run over several lines. */
 export const MONO = 16;
+/** ||spoiler||, hidden until clicked. */
+export const SPOILER = 32;
 
 /** A stretch of text with one look. Markers are the `*` and `_` that make it. */
 export interface Run {
@@ -34,7 +39,7 @@ const SPACE = /\s/;
 /** Splits text into runs, every character in exactly one, in order. `links` are words that link elsewhere.
  * `editing` lets `inline code` close after a space, so a command being typed
  * keeps its look at each space; `tidyCode` moves that space out before it is sent. */
-export function tokenize(text: string, links: TextLink[] = [], editing = false): Run[] {
+export function tokenize(text: string, links: TextLink[] = [], editing = false, spoilers = false): Run[] {
   const named = links
     .filter((l) => /^https?:\/\//i.test(l.url) && l.start >= 0 && l.length > 0 && l.start < text.length)
     .map((l) => [l.start, Math.min(text.length, l.start + l.length), l.url] as const)
@@ -88,6 +93,17 @@ export function tokenize(text: string, links: TextLink[] = [], editing = false):
         push("link", at, url[1], styles, url[2]);
         at = plain = url[1];
         continue;
+      }
+      if (spoilers && !(styles & (CODE | MONO | SPOILER)) && text.startsWith("||", at)) {
+        const close = text.indexOf("||", at + 2);
+        if (close > at + 2 && close + 2 <= to) {
+          push("text", plain, at, styles);
+          push("marker", at, at + 2, styles);
+          parse(at + 2, close, styles | SPOILER);
+          push("marker", close, close + 2, styles);
+          at = plain = close + 2;
+          continue;
+        }
       }
       if (!(styles & (CODE | MONO)) && text.startsWith("```", at)) {
         const close = text.indexOf("```", at + 3);
@@ -178,6 +194,12 @@ function marked(text: string, emojiSize: number, words?: string[]): ReactNode {
   return parts;
 }
 
+/** Whether a message's spoilers were clicked open, and how to open them. */
+interface SpoilerState {
+  revealed: boolean;
+  reveal: () => void;
+}
+
 function drawRun(
   run: Run,
   key: number,
@@ -186,8 +208,39 @@ function drawRun(
   words?: string[],
   mentions?: Mention[],
   onMention?: (id: string) => void,
+  spoiler?: SpoilerState,
 ): ReactNode {
   if (run.kind === "marker") return null;
+  if (run.styles & SPOILER && !spoiler?.revealed) {
+    const inner = <span aria-hidden>{withEmoji(run.text, emojiSize)}</span>;
+    // On one line (a chat list, a quote) it stays hidden: the message is where it opens.
+    if (!spoiler) {
+      return (
+        <span key={key} className="spoiler spoiler-still" role="img" aria-label="Spoiler">
+          {inner}
+        </span>
+      );
+    }
+    const open = (event: { stopPropagation: () => void; preventDefault: () => void }) => {
+      event.stopPropagation();
+      event.preventDefault();
+      spoiler.reveal();
+    };
+    return (
+      <span
+        key={key}
+        role="button"
+        tabIndex={0}
+        aria-label="Spoiler, show it"
+        title="Show spoiler"
+        className="spoiler"
+        onClick={open}
+        onKeyDown={(event) => (event.key === "Enter" || event.key === " ") && open(event)}
+      >
+        {inner}
+      </span>
+    );
+  }
   const className = styleClass(run.styles);
   if (run.kind === "link") {
     const href = run.href ?? (/^https?:\/\//i.test(run.text) ? run.text : `https://${run.text}`);
@@ -280,6 +333,7 @@ export function Formatted({
   mentions,
   onMention,
   links,
+  spoilers = false,
 }: {
   text: string;
   emojiSize?: number;
@@ -292,11 +346,15 @@ export function Formatted({
   onMention?: (id: string) => void;
   /** Words that link somewhere else. */
   links?: TextLink[];
+  /** Reads ||spoilers|| (Signal). */
+  spoilers?: boolean;
 }) {
+  const [revealed, setRevealed] = useState(false);
+  const spoiler: SpoilerState = { revealed, reveal: () => setRevealed(true) };
   const parts: ReactNode[] = [];
   let key = 0;
   let previousPlain = false;
-  const all = lines(tokenize(text, links));
+  const all = lines(tokenize(text, links, false, spoilers));
   // Consecutive quote lines share one bar.
   let quote: ReactNode[] | null = null;
   const endQuote = () => {
@@ -315,12 +373,12 @@ export function Formatted({
     if (block?.block !== "quote") endQuote();
     if (!block) {
       if (previousPlain) parts.push("\n");
-      parts.push(...line.map((run) => drawRun(run, key++, emojiSize, onLink, highlight, mentions, onMention)));
+      parts.push(...line.map((run) => drawRun(run, key++, emojiSize, onLink, highlight, mentions, onMention, spoiler)));
       if (!line.length && index > 0 && !previousPlain) parts.push("\n");
       previousPlain = true;
       return;
     }
-    const content = cutLine(line, block.cut).map((run) => drawRun(run, key++, emojiSize, onLink, highlight, mentions, onMention));
+    const content = cutLine(line, block.cut).map((run) => drawRun(run, key++, emojiSize, onLink, highlight, mentions, onMention, spoiler));
     previousPlain = false;
     if (block.block === "quote") {
       if (quote) quote.push(<br key={key++} />);
@@ -341,11 +399,11 @@ export function Formatted({
 }
 
 /** Formatted text on one line, as a chat list or a quote shows it: no markers, no blocks. */
-export function FormattedLine({ text, emojiSize = 18 }: { text: string; emojiSize?: number }) {
+export function FormattedLine({ text, emojiSize = 18, spoilers = false }: { text: string; emojiSize?: number; spoilers?: boolean }) {
   return (
     <>
-      {tokenize(text.replaceAll("\n", " ")).map((run, index) =>
-        run.kind === "marker" ? null : run.kind === "link" ? (
+      {tokenize(text.replaceAll("\n", " "), [], false, spoilers).map((run, index) =>
+        run.kind === "marker" ? null : run.kind === "link" && !(run.styles & SPOILER) ? (
           <span key={index}>{run.text}</span>
         ) : (
           drawRun(run, index, emojiSize)
@@ -361,9 +419,10 @@ const SIGNAL_STYLES: [number, SignalStyle][] = [
   [ITALIC, "italic"],
   [STRIKE, "strikethrough"],
   [CODE | MONO, "monospace"],
+  [SPOILER, "spoiler"],
 ];
 
-export type SignalStyle = "bold" | "italic" | "strikethrough" | "monospace";
+export type SignalStyle = "bold" | "italic" | "strikethrough" | "monospace" | "spoiler";
 
 /** A look over part of the text, or a mention: U+FFFC standing for the person with this ACI. */
 export interface StyleRange {
@@ -389,7 +448,7 @@ export function signalBody(text: string): { body: string; ranges: StyleRange[] }
     if (start !== undefined && body.length > start) ranges.push({ start, length: body.length - start, style });
     open.delete(style);
   };
-  for (const run of tokenize(text)) {
+  for (const run of tokenize(text, [], false, true)) {
     if (run.kind === "marker") continue;
     for (const [flags, style] of SIGNAL_STYLES) {
       if (run.styles & flags) {
@@ -455,11 +514,12 @@ export function mentionSpans(text: string, mentions: string[]): { start: number;
  * markers kept and dimmed so they can still be edited, and the people
  * picked to mention marked.
  */
-export function editorHtml(text: string, emojiSize = 20, mentions: string[] = []): string {
+export function editorHtml(text: string, emojiSize = 20, mentions: string[] = [], spoilers = false): string {
   const spans = mentions.length ? mentionSpans(text, mentions) : [];
   let html = "";
-  for (const run of tokenize(text, [], true)) {
+  for (const run of tokenize(text, [], true, spoilers)) {
     const classes = [styleClass(run.styles)];
+    if (run.styles & SPOILER && run.kind !== "marker") classes.push("composer-spoiler");
     if (run.kind === "marker") classes.push("composer-marker");
     if (run.kind === "link") classes.push("text-(--accent)");
     const className = classes.filter(Boolean).join(" ");
@@ -515,7 +575,7 @@ const WORD_BACK = 40;
  * inside formatting, a link or a ``` block. Undefined when the text is short
  * enough to show whole.
  */
-export function shortened(text: string, chars: number, lines: number): string | undefined {
+export function shortened(text: string, chars: number, lines: number, spoilers = false): string | undefined {
   let end = Math.min(text.length, chars);
   let count = 0;
   for (let at = text.indexOf("\n"); at !== -1 && at < end; at = text.indexOf("\n", at + 1)) {
@@ -531,7 +591,7 @@ export function shortened(text: string, chars: number, lines: number): string | 
   }
   // Back to the start of whatever formatted stretch the cut falls in.
   let stretch = -1;
-  for (const run of tokenize(text)) {
+  for (const run of tokenize(text, [], false, spoilers)) {
     if (run.start >= end) break;
     const plain = run.kind === "text" && run.styles === 0;
     stretch = plain ? -1 : stretch === -1 ? run.start : stretch;

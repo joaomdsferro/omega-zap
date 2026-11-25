@@ -88,7 +88,10 @@ fn avatar_path(app: &AppHandle, account: &str, name: &str) -> Option<PathBuf> {
 
 /// Hands a notice to the UI, which knows whether the chat is in front of the
 /// user. With no window open, it is shown here as the UI's settings say.
-pub fn deliver(app: &AppHandle, account: &str, event: &str, notice: Notice) {
+pub fn deliver(app: &AppHandle, account: &str, event: &str, mut notice: Notice) {
+    if account == "signal" {
+        notice.body = hide_spoilers(&notice.body);
+    }
     if tray::has_window(app) {
         let _ = app.emit(event, notice);
         return;
@@ -493,5 +496,33 @@ mod freedesktop {
                 _ => {}
             }
         }
+    }
+}
+
+/// Signal's spoilers (`||text||`, as the app keeps them) as blocks, so a
+/// notification doesn't give away what the sender hid.
+pub fn hide_spoilers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("||") {
+        let Some(len) = rest[open + 2..].find("||").filter(|&len| len > 0) else { break };
+        out.push_str(&rest[..open]);
+        out.push_str("■■■■");
+        rest = &rest[open + 2 + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod spoiler_tests {
+    use super::hide_spoilers;
+
+    #[test]
+    fn spoilers_turn_to_blocks() {
+        assert_eq!(hide_spoilers("he ||did it|| again"), "he ■■■■ again");
+        assert_eq!(hide_spoilers("a ||b|| c ||d||"), "a ■■■■ c ■■■■");
+        assert_eq!(hide_spoilers("no || pair"), "no || pair");
+        assert_eq!(hide_spoilers("empty |||| stays"), "empty |||| stays");
     }
 }

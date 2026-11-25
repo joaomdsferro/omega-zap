@@ -459,14 +459,17 @@ pub(crate) enum Look {
     Italic,
     Strike,
     Mono,
+    /// Hidden until tapped; the app writes it as `||text||`.
+    Spoiler,
 }
 
 impl Look {
-    /// From the number the protocol gives each style; spoilers have no marker.
+    /// From the number the protocol gives each style.
     pub(crate) fn from_style(style: i32) -> Option<Look> {
         match style {
             1 => Some(Look::Bold),
             2 => Some(Look::Italic),
+            3 => Some(Look::Spoiler),
             4 => Some(Look::Strike),
             5 => Some(Look::Mono),
             _ => None,
@@ -555,6 +558,7 @@ pub(crate) fn with_markers(text: &str, looks: &[(u32, u32, Look)]) -> String {
                 Look::Bold => "*",
                 Look::Italic => "_",
                 Look::Strike => "~",
+                Look::Spoiler => "||",
                 Look::Mono if chars[from..to].contains(&'\n') => "```",
                 Look::Mono => "`",
             };
@@ -606,6 +610,7 @@ fn body_ranges(ranges: Vec<SendRange>) -> Vec<BodyRange> {
                 "italic" => body_range::Style::Italic,
                 "strikethrough" => body_range::Style::Strikethrough,
                 "monospace" => body_range::Style::Monospace,
+                "spoiler" => body_range::Style::Spoiler,
                 _ => return None,
             };
             Some(BodyRange {
@@ -1856,6 +1861,7 @@ mod marker_tests {
         // A look that starts or ends on a space keeps its marker beside the word.
         assert_eq!(with_markers("a big one", &[(1, 5, Look::Bold)]), "a *big* one");
         assert_eq!(with_markers("x = 1", &[(0, 5, Look::Mono)]), "`x = 1`");
+        assert_eq!(with_markers("he did it", &[(3, 6, Look::Spoiler)]), "he ||did it||");
         // Offsets count UTF-16 units: the emoji takes two.
         assert_eq!(with_markers("😅 ok", &[(3, 2, Look::Italic)]), "😅 _ok_");
     }

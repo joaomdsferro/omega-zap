@@ -1,5 +1,6 @@
 import { pickFolder } from "../lib/files";
 import { isTauri } from "../lib/platform";
+import { hasSpoilers } from "../accounts/accounts";
 import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Chat, Contact, GroupInfo as Group, GroupMember, MessageInfo, MemberChange, Mention, Message, LinkPreview, OutgoingMedia, Person, PersonDetails, PinNote, Pins, StarredMessage, StickerLibrary, StickerShelf, TypingState, RequestAnswer, VoiceRecorder } from "../backend";
 import { ContactInfo } from "./ContactInfo";
@@ -893,7 +894,7 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
       {timerFor === chatKey && onSetDisappearing ? (
         <DisappearingDialog current={chat.disappearing} onSet={onSetDisappearing} onClose={() => setTimerFor(null)} />
       ) : null}
-      <PinnedBar pins={pins} chatKey={chatKey} onJump={setJumpTo} />
+      <PinnedBar pins={pins} chatKey={chatKey} onJump={setJumpTo} spoilers={hasSpoilers(chat.account)} />
       {searchOpen ? <ChatSearch query={searchQuery} onQuery={setSearchQuery} found={searchFound} historyMissing={historyMissing} onJump={setJumpTo} onClose={() => setSearching(null)} /> : null}
 
       <div className="relative flex min-h-0 flex-1 flex-col">
@@ -1173,7 +1174,7 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
       ) : null}
 
       {editing && onEdit ? (
-        <EditDialog message={editing} onSave={(text) => onEdit(editing, text)} onClose={() => setEditing(null)} />
+        <EditDialog message={editing} onSave={(text) => onEdit(editing, text)} onClose={() => setEditing(null)} spoilers={hasSpoilers(chat.account)} />
       ) : null}
       {pinning && onPin ? (
         <PinDialog full={pins.length >= 3} onPin={(secs) => onPin(pinning, secs)} onClose={() => setPinning(null)} />

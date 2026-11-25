@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { isWhatsApp, type AccountId } from "../accounts/accounts";
+import { hasSpoilers, isWhatsApp, type AccountId } from "../accounts/accounts";
 import type { GroupMember, LinkPreview, Mention, OutgoingMedia, ReplyQuote, StickerShelf, TypingState, VoiceRecorder } from "../backend";
 import { Emoji } from "../lib/emoji";
 import { emojiForShortcode, emoticonAtEnd, searchEmoji } from "../lib/emojiSearch";
@@ -780,7 +780,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
     <div ref={root} className="relative shrink-0 bg-(--composer-bg)">
       {/* With the styles already open over the box, a second set over the selection only covers them. */}
       {selected && !formatOpen && !recording && !disabled ? (
-        <SelectionBar input={input} rect={selected} within={root} onMore={() => setFormatOpen(true)} />
+        <SelectionBar input={input} rect={selected} within={root} onMore={() => setFormatOpen(true)} spoilers={hasSpoilers(account)} />
       ) : null}
       {emojiOpen ? (
         <div
@@ -883,7 +883,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
           <div className="min-w-0 flex-1 overflow-hidden rounded-[7.5px] border-l-4 border-(--accent) bg-(--quote-bg) px-3 py-2">
             <p className="text-[12.8px] font-medium text-(--accent)">{replyTo.author}</p>
             <p className="truncate text-[13.2px] text-(--text-secondary)">
-              <FormattedLine text={replyTo.text} emojiSize={17} />
+              <FormattedLine text={replyTo.text} emojiSize={17} spoilers={hasSpoilers(account)} />
             </p>
           </div>
           <button type="button" onClick={onCancelReply} aria-label="Cancel reply" className={iconButton.replace("mb-0.75 ", "")}>
@@ -928,7 +928,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
           ))}
         </ul>
       ) : null}
-      {formatOpen && !recording ? <FormatChips input={input} /> : null}
+      {formatOpen && !recording ? <FormatChips input={input} spoilers={hasSpoilers(account)} /> : null}
       {recording && voice && onSendMedia ? (
         <VoiceBar
           key={chatId}
@@ -995,6 +995,7 @@ export function Composer({ chatId, account, disabled, disabledReason, replyTo, o
         <MessageInput
           ref={input}
           mentions={picked.map((m) => m.text)}
+          spoilers={hasSpoilers(account)}
           onChange={(value, at) => {
             typing.typed(value.trim().length > 0);
             textNow.current = value;

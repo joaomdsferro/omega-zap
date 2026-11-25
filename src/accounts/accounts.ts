@@ -88,5 +88,10 @@ export function isWhatsApp(id: AccountId): boolean {
   return id === "whatsapp" || id === "business";
 }
 
+/** Networks whose texts can hide words as a spoiler, written `||text||` here. */
+export function hasSpoilers(id: AccountId): boolean {
+  return id === "signal";
+}
+
 /** Networks planned next; listed in Settings so the roadmap is visible. */
 export const PLANNED_ACCOUNTS: string[] = [];

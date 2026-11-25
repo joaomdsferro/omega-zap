@@ -781,6 +781,33 @@ body {
 }
 
 /* The * and _ that make the formatting stay, faded, so they can be edited. */
+/* A Signal spoiler: the words under a dotted veil until clicked. */
+.spoiler {
+  border-radius: 4px;
+  background-color: color-mix(in srgb, var(--text-secondary) 45%, transparent);
+  background-image: radial-gradient(var(--text-primary) 0.7px, transparent 1px);
+  background-size: 4px 4px;
+  color: transparent;
+  cursor: pointer;
+  user-select: none;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.spoiler img {
+  visibility: hidden;
+}
+.spoiler-still {
+  cursor: inherit;
+}
+.spoiler:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.composer-spoiler {
+  border-radius: 3px;
+  background-color: color-mix(in srgb, var(--text-secondary) 22%, transparent);
+}
+
 .composer-marker {
   color: var(--text-secondary);
   font-weight: normal;

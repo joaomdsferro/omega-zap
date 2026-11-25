@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
-import { isWhatsApp, type AccountId } from "../accounts/accounts";
+import { hasSpoilers, isWhatsApp, type AccountId } from "../accounts/accounts";
 import type { DeliveryStatus, GroupMember, LinkPreview, Message, ReplyQuote } from "../backend";
 import { authorColor } from "../lib/avatar";
 import { formatMessageTime, formatVoiceDuration, timerLabel } from "../lib/format";
@@ -340,8 +340,9 @@ function QuoteThumb({ message, index, video, loadMedia }: { message: Message; in
   );
 }
 
-function Quote({ quote, onJumpTo, quoted, loadMedia, onOpenPhoto }: {
+function Quote({ quote, onJumpTo, quoted, loadMedia, onOpenPhoto, spoilers }: {
   quote: ReplyQuote;
+  spoilers?: boolean;
   onJumpTo?: (messageId: string) => void;
   quoted?: Message;
   loadMedia?: LoadMedia;
@@ -363,7 +364,7 @@ function Quote({ quote, onJumpTo, quoted, loadMedia, onOpenPhoto }: {
         </p>
       )}
       <p className="line-clamp-2 text-[13.2px] text-(--text-secondary)">
-        <FormattedLine text={quote.text ?? ""} emojiSize={17} />
+        <FormattedLine text={quote.text ?? ""} emojiSize={17} spoilers={spoilers} />
       </p>
     </>
   );
@@ -463,8 +464,8 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
     () =>
       !shortenLongTexts || highlight?.length || !message.text
         ? undefined
-        : shortened(message.text, longTextChars, longTextLines),
-    [shortenLongTexts, longTextChars, longTextLines, highlight, message.text],
+        : shortened(message.text, longTextChars, longTextLines, hasSpoilers(account)),
+    [shortenLongTexts, longTextChars, longTextLines, highlight, message.text, account],
   );
   const cut = shortText !== undefined && !expanded;
   /** Set on "Show less", so the bubble is brought back into view once it is short. */
@@ -725,7 +726,7 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
         ) : null}
 
         {message.replyTo ? (
-          <Quote quote={message.replyTo} onJumpTo={onJumpTo} quoted={quoted} loadMedia={loadMedia} onOpenPhoto={onOpenPhoto} />
+          <Quote quote={message.replyTo} onJumpTo={onJumpTo} quoted={quoted} loadMedia={loadMedia} onOpenPhoto={onOpenPhoto} spoilers={hasSpoilers(account)} />
         ) : null}
 
         {message.attachments?.length ? (
@@ -799,7 +800,7 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
           ) : (
             <>
               <p className={["px-0.5 wrap-break-word whitespace-pre-wrap", cut ? "read-more-fade" : ""].join(" ")}>
-                <Formatted text={(cut ? shortText : message.text) ?? ""} onLink={openLink} highlight={highlight} mentions={message.mentions} onMention={onOpenPerson} links={message.textLinks} />
+                <Formatted text={(cut ? shortText : message.text) ?? ""} onLink={openLink} highlight={highlight} mentions={message.mentions} onMention={onOpenPerson} links={message.textLinks} spoilers={hasSpoilers(account)} />
                 {shortText === undefined ? metaSpacer : null}
               </p>
               {shortText !== undefined ? (

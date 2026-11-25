@@ -9,6 +9,8 @@ interface PinnedBarProps {
   /** Same for the same chat, so the bar starts over in another one. */
   chatKey: string;
   onJump: (messageId: string) => void;
+  /** Hides ||spoilers|| (Signal). */
+  spoilers?: boolean;
 }
 
 /** What a pinned message says, on one line. */
@@ -22,7 +24,7 @@ function pinText(message: Message): string {
  * The messages pinned in a chat, over the conversation as on WhatsApp: one
  * shows at a time; clicking it goes to it and brings up the next one.
  */
-export function PinnedBar({ pins, chatKey, onJump }: PinnedBarProps) {
+export function PinnedBar({ pins, chatKey, onJump, spoilers }: PinnedBarProps) {
   const [at, setAt] = useState(0);
   useEffect(() => setAt(0), [chatKey]);
   if (!pins.length) return null;
@@ -56,7 +58,7 @@ export function PinnedBar({ pins, chatKey, onJump }: PinnedBarProps) {
           </span>
         ) : null}
         <span className="block truncate text-[14px] leading-5 text-(--text-secondary)">
-          <FormattedLine text={pinText(shown)} emojiSize={16} />
+          <FormattedLine text={pinText(shown)} emojiSize={16} spoilers={spoilers} />
         </span>
       </span>
       <PinIcon size={18} className="shrink-0 text-(--icon)" />

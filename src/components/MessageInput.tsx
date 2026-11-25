@@ -42,6 +42,8 @@ interface MessageInputProps {
   label: string;
   /** People picked to mention, "@Name", marked where they are in the text. */
   mentions?: string[];
+  /** Reads ||spoilers|| and gives Ctrl+Shift+B for them (Signal). */
+  spoilers?: boolean;
 }
 
 interface Snapshot {
@@ -123,7 +125,7 @@ function pointAt(root: HTMLElement, offset: number): [Node, number] {
 }
 
 export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(function MessageInput(
-  { onChange, onCaret, onSelect, onKeyDown, onPasteFiles, placeholder, disabled, label, mentions },
+  { onChange, onCaret, onSelect, onKeyDown, onPasteFiles, placeholder, disabled, label, mentions, spoilers = false },
   ref,
 ) {
   const box = useRef<HTMLDivElement>(null);
@@ -175,7 +177,7 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
   function draw(value: string, start: number, end = start, typed = false) {
     const root = box.current;
     if (!root) return;
-    const html = editorHtml(value, 20, marked.current);
+    const html = editorHtml(value, 20, marked.current, spoilers);
     if (root.innerHTML !== html) {
       // Emptying the box takes its scroll back to the top.
       const scroll = root.scrollTop;
@@ -395,7 +397,8 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
     }
     // The shortcuts WhatsApp Web has for its formatting.
     const marks: Record<string, string> = { b: "*", i: "_" };
-    const shifted: Record<string, string> = { x: "~", m: "```" };
+    // Signal Desktop's shortcut for a spoiler.
+    const shifted: Record<string, string> = { x: "~", m: "```", ...(spoilers ? { b: "||" } : {}) };
     const mark = event.shiftKey ? shifted[key] : marks[key];
     // Ctrl+Alt+Shift+M is the app's mute, not monospace.
     if (mod && mark && !event.altKey) {
