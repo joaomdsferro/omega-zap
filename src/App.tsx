@@ -1599,6 +1599,14 @@ function Shell() {
             .catch(() => {});
         }}
         onRespondRequest={selectedBackend?.respondRequest ? (action) => respondRequest(selectedChat, action) : undefined}
+        onViewOnceViewed={
+          selectedBackend?.viewOnceViewed
+            ? async (message) => {
+                const viewed = await selectedBackend.viewOnceViewed!(message.chatId, message.id);
+                if (messagesOf.current === `${selectedChat.account}:${selectedChat.id}`) setMessages((prev) => upsert(prev, viewed));
+              }
+            : undefined
+        }
         onSetDisappearing={
           selectedBackend?.setDisappearing
             ? async (secs) => {

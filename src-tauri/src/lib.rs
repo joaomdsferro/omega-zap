@@ -479,6 +479,7 @@ pub fn run() {
             signal::commands::signal_edit_message,
             signal::commands::signal_fetch_media,
             signal::commands::signal_open_media,
+            signal::commands::signal_view_once_viewed,
             signal::commands::signal_save_media,
             signal::commands::signal_react,
             signal::commands::signal_set_typing,

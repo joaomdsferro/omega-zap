@@ -165,6 +165,9 @@ enum Command {
     /// Answers a message request: `accept`, `delete`, `block` or
     /// `block_and_delete`, as our other devices are told.
     Respond { id: u64, chat: String, action: String, ts: u64 },
+    /// Tells our other devices a view-once message (who sent it, when) was
+    /// opened here, so it goes there too.
+    ViewOnceOpen { id: u64, sender: String, target_ts: u64, ts: u64 },
     /// Sets a chat's disappearing-message timer, in seconds (0 turns it off).
     Timer { id: u64, chat: String, secs: u32, ts: u64 },
     /// Deletes stored messages of a chat that disappeared, named by when
@@ -357,6 +360,9 @@ enum Event {
         expires_in: Option<u32>,
         /// When its countdown started, when the history says.
         expire_start: Option<u64>,
+        /// Its photo or video can be opened once, then it goes.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        view_once: bool,
     },
     /// The disappearing-message timer of a chat, in seconds (0 is off).
     /// `note` is a change someone made, shown in the conversation; without it,
@@ -389,6 +395,9 @@ enum Event {
     /// Who the account blocks, as the phone listed them: people by ACI and
     /// the groups this computer knows, by chat id.
     Blocked { ids: Vec<String>, groups: Vec<String> },
+    /// A view-once message, named by who sent it and when, was opened on
+    /// another of our devices.
+    ViewOnceOpened { sender: String, ts: u64 },
     /// A message request was answered on another device: `accept`, `delete`,
     /// `block`, `block_and_delete` or `spam`.
     Responded { chat: String, action: &'static str },
@@ -939,6 +948,7 @@ impl Receiver {
             delivery: None,
             expires_in: message.expire_timer.filter(|secs| *secs > 0),
             expire_start: None,
+            view_once: message.is_view_once == Some(true),
         });
         // After the message, so the chat it belongs to exists by then.
         if !from_me && !self.history {
@@ -978,6 +988,11 @@ impl Receiver {
             if let Some(on) = configuration.typing_indicators {
                 TYPING_INDICATORS.store(on, Ordering::Relaxed);
             }
+        }
+        if let Some(SyncContent::ViewOnceOpen(open)) = &sync.content
+            && let (Some(sender), Some(ts)) = (aci(&open.sender_aci, &open.sender_aci_binary), open.timestamp)
+        {
+            emit(Event::ViewOnceOpened { sender, ts });
         }
         if let Some(SyncContent::Blocked(blocked)) = &sync.content {
             let mut ids: Vec<String> = blocked.acis.clone();
@@ -1358,6 +1373,18 @@ async fn block(
     Ok(())
 }
 
+/// Tells our other devices that a view-once message was opened here.
+async fn view_once_open(manager: &mut Signal, me: Uuid, author: &str, target_ts: u64, ts: u64) -> Result<(), String> {
+    let uuid: Uuid = author.parse().map_err(|_| "Unknown sender.")?;
+    let open = sync_message::ViewOnceOpen {
+        sender_aci: Some(uuid.to_string()),
+        sender_aci_binary: Some(uuid.as_bytes().to_vec()),
+        timestamp: Some(target_ts),
+    };
+    let sync = SyncMessage { content: Some(SyncContent::ViewOnceOpen(open)), ..SyncMessage::with_padding(&mut rand::rng()) };
+    sync_to_self(manager, me, sync, ts).await
+}
+
 /// Answers a message request on our other devices. Accepting also gives the
 /// person our profile key, so they see our name and picture, as Signal does.
 async fn respond(manager: &mut Signal, me: Uuid, chat: &str, action: &str, ts: u64) -> Result<(), String> {
@@ -1680,6 +1707,10 @@ async fn session(
                     };
                     emit(Event::Done { id, error });
                 }
+                Some(Command::ViewOnceOpen { id, sender: author, target_ts, ts }) => {
+                    let error = view_once_open(&mut sender, me, &author, target_ts, ts).await.err();
+                    emit(Event::Done { id, error });
+                }
                 Some(Command::Respond { id, chat, action, ts }) => {
                     let error = respond(&mut sender, me, &chat, &action, ts).await.err();
                     emit(Event::Done { id, error });
@@ -1776,6 +1807,7 @@ async fn run(path: String) {
                         | Command::Typing { id, .. }
                         | Command::Block { id, .. }
                         | Command::Respond { id, .. }
+                        | Command::ViewOnceOpen { id, .. }
                         | Command::Timer { id, .. }
                         | Command::Forget { id, .. }
                         | Command::UploadPack { id, .. }

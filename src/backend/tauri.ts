@@ -9,6 +9,7 @@ import { officialLogo } from "../lib/logos";
 import { mentionSpans, signalBody } from "../lib/markup";
 import { MAX_SEND_BYTES, base64Json, fileDetails } from "../lib/outgoing";
 import type {
+  ViewOnce,
   Pins,
   Place,
   Poll,
@@ -121,6 +122,7 @@ interface RawMessage {
   timer?: number;
   expiresIn?: number;
   expiresAt?: number | null;
+  viewOnce?: { state: ViewOnce["state"]; attachment: RawMessage["attachments"][number] | null };
 }
 
 interface RawGroupRef {
@@ -243,17 +245,7 @@ function toMessage(raw: RawMessage): Message {
     replyTo: raw.replyTo ? { author: raw.replyTo.author, fromMe: raw.replyTo.fromMe, id: raw.replyTo.id ?? undefined, text: raw.replyTo.text } : undefined,
     status: raw.status ?? undefined,
     hasMedia: raw.hasMedia,
-    attachments: raw.attachments.length
-      ? raw.attachments.map((a) => ({
-          kind: a.kind,
-          mime: a.mime,
-          fileName: a.fileName ?? undefined,
-          size: a.size,
-          width: a.width ?? undefined,
-          height: a.height ?? undefined,
-          stickerId: a.stickerId,
-        }))
-      : undefined,
+    attachments: raw.attachments.length ? raw.attachments.map(toAttachment) : undefined,
     mediaWidth: raw.mediaWidth ?? undefined,
     mediaHeight: raw.mediaHeight ?? undefined,
     hd: raw.hd || undefined,
@@ -278,6 +270,21 @@ function toMessage(raw: RawMessage): Message {
     timer: raw.timer,
     expiresIn: raw.expiresIn,
     expiresAt: raw.expiresAt ?? undefined,
+    viewOnce: raw.viewOnce
+      ? { state: raw.viewOnce.state, attachment: raw.viewOnce.attachment ? toAttachment(raw.viewOnce.attachment) : undefined }
+      : undefined,
+  };
+}
+
+function toAttachment(a: RawMessage["attachments"][number]): Attachment {
+  return {
+    kind: a.kind,
+    mime: a.mime,
+    fileName: a.fileName ?? undefined,
+    size: a.size,
+    width: a.width ?? undefined,
+    height: a.height ?? undefined,
+    stickerId: a.stickerId,
   };
 }
 
@@ -340,6 +347,7 @@ export class TauriBackend implements ChatBackend {
   setBlocked?: (id: string, blocked: boolean) => Promise<void>;
   respondRequest?: (chatId: string, action: RequestAnswer) => Promise<void>;
   setDisappearing?: (chatId: string, secs: number) => Promise<Message>;
+  viewOnceViewed?: (chatId: string, messageId: string) => Promise<Message>;
   createGroup?: (name: string, members: string[]) => Promise<{ id: string; notAdded: string[] }>;
   leaveGroup?: (id: string) => Promise<void>;
   editGroup?: (id: string, changes: { name?: string; description?: string }) => Promise<GroupInfo>;
@@ -485,6 +493,7 @@ export class TauriBackend implements ChatBackend {
         this.setBlocked = (id, blocked) => this.invoke("signal_set_blocked", { id, blocked });
         this.respondRequest = (chatId, action) => this.invoke("signal_respond_request", { chatId, action });
         this.setDisappearing = async (chatId, secs) => toMessage(await this.invoke<RawMessage>("signal_set_disappearing", { chatId, secs }));
+        this.viewOnceViewed = async (chatId, messageId) => toMessage(await this.invoke<RawMessage>("signal_view_once_viewed", { chatId, messageId }));
         this.sendMedia = async (chatId, item, replyTo) => {
           if (item.kind !== "sticker") throw new Error("Only stickers from your library can be sent on Signal for now.");
           return toMessage(await this.invoke<RawMessage>("signal_send_sticker", { chatId, id: item.id, replyTo: replyTo ?? null }));

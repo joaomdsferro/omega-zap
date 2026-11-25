@@ -23,7 +23,7 @@ use base64::Engine as _;
 use crate::account::{AccountState, AccountStatus, Me, OutgoingFile, OutgoingLink, lock, render_qr, secure_dir};
 use crate::store::{
     ChatStore, ChatSummary, History, ContactDto, Content, Deletion, Delivery, Incoming, LinkPreview, ListDto, MediaRef, MessageDto, MsgKind,
-    OWN_AVATAR, ReplyRef, StarredDto, StoredMessage, avatar_file, now_ms,
+    OWN_AVATAR, ReplyRef, StarredDto, StoredMessage, ViewOnce, avatar_file, now_ms,
 };
 
 const BRIDGE: &str = "omega-zap-signal";
@@ -110,6 +110,9 @@ enum BridgeEvent {
         /// When its countdown started, when the history says.
         #[serde(default)]
         expire_start: Option<i64>,
+        /// Its photo or video opens once.
+        #[serde(default)]
+        view_once: bool,
     },
     /// A chat's disappearing-message timer; `note` when someone changed it.
     Timer {
@@ -164,6 +167,9 @@ enum BridgeEvent {
     Typing { chat: String, is_group: bool, sender: String, active: bool },
     /// The phone's blocked list: people by ACI, groups by chat id.
     Blocked { ids: Vec<String>, groups: Vec<String> },
+    /// A view-once message, named by who sent it and when, was opened on
+    /// another of our devices.
+    ViewOnceOpened { sender: String, ts: i64 },
     /// A message request answered on another device.
     Responded { chat: String, action: String },
     ProfileKey { id: String },
@@ -984,6 +990,9 @@ impl SignalManager {
     /// for its type.
     pub async fn open_media(&self, chat_id: &str, message_id: &str, index: usize) -> Result<(), String> {
         self.recall(chat_id, message_id);
+        if lock(&self.store).is_view_once(chat_id, message_id) {
+            return Err("A view-once photo or video only opens here.".into());
+        }
         use tauri_plugin_opener::OpenerExt;
         let name = self.fetch_media(chat_id, message_id, index).await?;
         let file_name = Path::new(&name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -999,6 +1008,9 @@ impl SignalManager {
     /// Downloads an attachment if needed and saves a copy in the Downloads
     /// folder, returning where it went.
     pub async fn save_media(&self, chat_id: &str, message_id: &str, index: usize, dir: Option<&str>) -> Result<String, String> {
+        if lock(&self.store).is_view_once(chat_id, message_id) {
+            return Err("A view-once photo or video can't be saved.".into());
+        }
         let name = self.fetch_media(chat_id, message_id, index).await?;
         crate::account::save_to_downloads(&self.app, &self.dir.join(MEDIA_DIR).join(&name), dir)
     }
@@ -1272,6 +1284,39 @@ impl SignalManager {
         drop(store);
         self.mark_dirty();
         Ok(())
+    }
+
+    /// A view-once message was looked at here and closed: it goes, here and
+    /// on our other devices, as on Signal's apps.
+    pub async fn view_once_viewed(&self, chat_id: &str, message_id: &str) -> Result<MessageDto, String> {
+        self.recall(chat_id, message_id);
+        let (dto, files, source) = {
+            let mut store = lock(&self.store);
+            let source = store.quote_source(chat_id, message_id).ok_or("That message is gone.")?;
+            let (dto, files) = store.view_once_opened(chat_id, message_id).ok_or("It was already opened.")?;
+            (dto, files, source)
+        };
+        self.drop_view_once(chat_id, source.ts_ms, files).await;
+        if let Some(sender) = source.sender {
+            let command = serde_json::json!({ "cmd": "view_once_open", "sender": sender, "targetTs": source.ts_ms, "ts": now_ms() });
+            if let Err(e) = self.request(command, SEND_TIMEOUT).await {
+                log::warn!("signal: a view-once message opened here stays unopened on the phone: {e}");
+            }
+        }
+        Ok(dto)
+    }
+
+    /// What is left of an opened view-once message: its files here, and
+    /// presage's copy, so a replay doesn't bring it back.
+    async fn drop_view_once(&self, chat_id: &str, ts: i64, files: Vec<MediaRef>) {
+        for media in files {
+            let _ = fs::remove_file(self.dir.join(MEDIA_DIR).join(media_file_name(&media)));
+        }
+        self.mark_dirty();
+        let command = serde_json::json!({ "cmd": "forget", "chat": chat_id, "timestamps": [ts] });
+        if let Err(e) = self.request(command, SEND_TIMEOUT).await {
+            log::info!("signal: an opened view-once message left in the session store: {e}");
+        }
     }
 
     /// Answers a message request: `accept` lets them see we read their
@@ -1655,7 +1700,25 @@ impl SignalManager {
                 drop(store);
                 self.mark_dirty();
             }
-            BridgeEvent::Message { chat, is_group, sender, from_me, ts, kind, text, media_label, quote, attachments, history, delivery, expires_in, expire_start } => {
+            BridgeEvent::Message { chat, is_group, sender, from_me, ts, kind, text, media_label, quote, attachments, history, delivery, expires_in, expire_start, view_once } => {
+                // A view-once photo or video is never shown as one: it opens
+                // once from its own bubble. Ours, sent from the phone, can't be opened.
+                let (kind, media_label, attachments, view_once) = if view_once {
+                    let what = match attachments.first().map(MediaRef::kind) {
+                        Some("video") => "View-once video",
+                        Some("image" | "gif") => "View-once photo",
+                        _ => "View-once media",
+                    };
+                    let state = match () {
+                        _ if from_me => ViewOnce::Sent,
+                        _ if attachments.is_empty() => ViewOnce::Viewed,
+                        _ => ViewOnce::Unopened,
+                    };
+                    let attachments = if state == ViewOnce::Unopened { attachments } else { Vec::new() };
+                    (MsgKind::Media, Some(what.to_string()), attachments, Some(state))
+                } else {
+                    (kind, media_label, attachments, None)
+                };
                 let reply_to = quote.map(|q| ReplyRef {
                     id: q.author.as_deref().zip(q.ts).map(|(author, ts)| self.message_id(author, ts)),
                     author_jid: q.author,
@@ -1681,6 +1744,7 @@ impl SignalManager {
                     sticker_pack: None,
                     hd: false,
                     text_links: Vec::new(),
+                    view_once,
                 };
                 let id = if from_me { ts.to_string() } else { self.message_id(&sender, ts) };
                 let incoming = Incoming {
@@ -1868,6 +1932,20 @@ impl SignalManager {
                     let _ = self.app.emit("signal://message", dto);
                 }
                 self.mark_dirty();
+            }
+            BridgeEvent::ViewOnceOpened { sender, ts } => {
+                let id = self.message_id(&sender, ts);
+                // A 1:1 chat is the sender's; a group's is wherever it is kept.
+                self.recall(&sender, &id);
+                let chats = lock(&self.store).chats_with(&id);
+                for chat in chats {
+                    let opened = lock(&self.store).view_once_opened(&chat, &id);
+                    if let Some((dto, files)) = opened {
+                        let _ = self.app.emit("signal://message", dto);
+                        let mgr = self.clone();
+                        tauri::async_runtime::spawn(async move { mgr.drop_view_once(&chat, ts, files).await });
+                    }
+                }
             }
             BridgeEvent::Blocked { ids, groups } => {
                 if lock(&self.store).set_blocklist(ids.into_iter().chain(groups)) {

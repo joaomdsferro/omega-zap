@@ -560,6 +560,15 @@ export const StrikeIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** A dashed ring around a 1: media that opens once. */
+export const ViewOnceIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 3a9 9 0 0 1 9 9M21 12a9 9 0 0 1-9 9" />
+    <path d="M12 21a9 9 0 0 1-9-9M3 12a9 9 0 0 1 9-9" strokeDasharray="2.2 2.6" />
+    <path d="M10.5 9.5 12.5 8v8" />
+  </Svg>
+);
+
 /** An eye struck through: text hidden as a spoiler. */
 export const SpoilerIcon = (p: IconProps) => (
   <Svg {...p}>

@@ -99,6 +99,8 @@ interface ChatViewProps {
   onMuteChat?: (chatId: string, muted: boolean) => Promise<void>;
   /** Sets the chat's disappearing-message timer, in seconds (0 turns it off). */
   onSetDisappearing?: (secs: number) => Promise<void>;
+  /** A view-once message was looked at and closed. */
+  onViewOnceViewed?: (message: Message) => Promise<void>;
   /** Answers this chat's message request. */
   onRespondRequest?: (action: RequestAnswer) => void;
   /** Asks to block or unblock someone; settles once it is done, failing when cancelled. */
@@ -138,7 +140,7 @@ interface ChatViewProps {
   pinsTick?: number;
 }
 
-export function ChatView({ chat, messages, subtitle, showAccount, canSend, cannotSendReason, onSend, onRetry, onDiscard, canAttach, onSendMedia, stickers, voice, onError, loadMedia, openMedia, saveMedia, loadLinkThumbnail, loadMessageInfo, onReact, onStar, onForward, onDelete, onEdit, onVote, onMessageNumber, focusMessageId, onFocused, onLoadOlder, historyTick, searchMessages, completeHistory, loadPerson, loadPersonDetails, onMessagePerson, onOpenChatId, onStarred, onMuteChat, onSetDisappearing, onRespondRequest, onBlock, onClearChat, onDeleteChat, onExitGroup, onEditGroup, onChangeMembers, loadContacts, groupTick, onTyping, loadPinned, onPin, pinsTick, loadGroup, loadGroupDetails }: ChatViewProps) {
+export function ChatView({ chat, messages, subtitle, showAccount, canSend, cannotSendReason, onSend, onRetry, onDiscard, canAttach, onSendMedia, stickers, voice, onError, loadMedia, openMedia, saveMedia, loadLinkThumbnail, loadMessageInfo, onReact, onStar, onForward, onDelete, onEdit, onVote, onMessageNumber, focusMessageId, onFocused, onLoadOlder, historyTick, searchMessages, completeHistory, loadPerson, loadPersonDetails, onMessagePerson, onOpenChatId, onStarred, onMuteChat, onSetDisappearing, onViewOnceViewed, onRespondRequest, onBlock, onClearChat, onDeleteChat, onExitGroup, onEditGroup, onChangeMembers, loadContacts, groupTick, onTyping, loadPinned, onPin, pinsTick, loadGroup, loadGroupDetails }: ChatViewProps) {
   const [personId, setPersonId] = useState<string | null>(null);
   const closePerson = useCallback(() => setPersonId(null), []);
   const loadShownPerson = useCallback(() => loadPerson!(personId!), [loadPerson, personId]);
@@ -807,6 +809,25 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
 
   const openPhoto = useCallback((photo: Message, index: number) => setViewing(`${photo.id}#${index}`), []);
 
+  // A view-once photo or video opens alone, and goes when it is closed. It is
+  // fetched first, so one that can't be downloaded isn't lost unseen.
+  const [viewOnce, setViewOnce] = useState<ViewerItem | null>(null);
+  const openViewOnce = useMemo(() => {
+    if (!loadMedia || !onViewOnceViewed) return undefined;
+    return async (message: Message) => {
+      const attachment = message.viewOnce?.attachment;
+      if (!attachment) return;
+      const shown: Message = { ...message, hasMedia: true, attachments: [attachment] };
+      try {
+        await loadMedia(shown, 0);
+      } catch (e) {
+        onError?.(`The view-once ${attachment.kind === "video" ? "video" : "photo"} could not be downloaded: ${e}`);
+        return;
+      }
+      setViewOnce({ key: `${message.id}#0`, message: shown, index: 0, attachment });
+    };
+  }, [loadMedia, onViewOnceViewed, onError]);
+
   /** Wraps a bubble or album so that, while selecting, a click picks it. */
   function selectable(key: string, group: Message[], node: ReactNode, mine: boolean) {
     return (
@@ -979,6 +1000,7 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
                     openMedia={openMedia}
                     loadLinkThumbnail={loadLinkThumbnail}
                     onOpenPhoto={loadMedia ? openPhoto : undefined}
+                    onOpenViewOnce={openViewOnce}
                     quoted={message.replyTo?.id ? byId.get(message.replyTo.id) : undefined}
                     {...(message.outbox
                       ? {
@@ -1158,6 +1180,20 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
           loadMedia={loadMedia}
           onClose={() => setViewing(null)}
           onReply={canSend ? setReplyingTo : undefined}
+        />
+      ) : null}
+
+      {viewOnce && loadMedia ? (
+        <MediaViewer
+          chat={chat}
+          items={[viewOnce]}
+          startKey={viewOnce.key}
+          loadMedia={loadMedia}
+          onClose={() => {
+            const seen = viewOnce.message;
+            setViewOnce(null);
+            onViewOnceViewed?.(seen).catch((e) => onError?.(String(e)));
+          }}
         />
       ) : null}
 

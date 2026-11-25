@@ -131,6 +131,11 @@ pub async fn signal_fetch_media(
 }
 
 #[tauri::command]
+pub async fn signal_view_once_viewed(mgr: Mgr<'_>, chat_id: String, message_id: String) -> Result<MessageDto, String> {
+    mgr.view_once_viewed(&chat_id, &message_id).await
+}
+
+#[tauri::command]
 pub async fn signal_send_file(mgr: Mgr<'_>, request: tauri::ipc::Request<'_>) -> Result<MessageDto, String> {
     let (file, bytes) = crate::account::outgoing_file(&request)?;
     mgr.send_file(file, bytes).await

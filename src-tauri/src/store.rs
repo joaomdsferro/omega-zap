@@ -302,6 +302,30 @@ pub struct Content {
     /// Words in the text that link somewhere else (Telegram's text links).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_links: Vec<TextLink>,
+    /// A photo or video that opens once (Signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_once: Option<ViewOnce>,
+}
+
+/// Where a view-once message stands.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewOnce {
+    /// Theirs, not opened yet: its attachment is kept until it is.
+    Unopened,
+    /// Opened, here or on another device: its attachment is gone.
+    Viewed,
+    /// Ours, sent from the phone: we can't open it either.
+    Sent,
+}
+
+/// A view-once message as the UI shows it.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewOnceDto {
+    pub state: ViewOnce,
+    /// The attachment, while it can still be opened.
+    pub attachment: Option<AttachmentDto>,
 }
 
 /// Part of a message's text that opens `url`, as Telegram's text links do.
@@ -395,6 +419,7 @@ impl Content {
             sticker_pack: None,
             hd: false,
             text_links: Vec::new(),
+            view_once: None,
         }
     }
 
@@ -419,6 +444,7 @@ impl Content {
             sticker_pack: None,
             hd: false,
             text_links: Vec::new(),
+            view_once: None,
         }
     }
 
@@ -764,6 +790,18 @@ pub struct ChatSummary {
     pub is_me: bool,
 }
 
+fn attachment_dto(a: &MediaRef) -> AttachmentDto {
+    AttachmentDto {
+        kind: a.kind().to_string(),
+        mime: a.mime.clone(),
+        file_name: a.file_name.clone(),
+        size: a.size,
+        width: Some(a.width).filter(|w| *w > 0),
+        height: Some(a.height).filter(|h| *h > 0),
+        sticker_id: None,
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentDto {
@@ -871,6 +909,8 @@ pub struct MessageDto {
     pub expires_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sticker_pack: Option<SharedPackDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_once: Option<ViewOnceDto>,
 }
 
 /// A disappearing-message timer in words, as Signal names its choices.
@@ -1613,7 +1653,7 @@ impl ChatStore {
             .map(|c| {
                 c.messages
                     .iter()
-                    .filter(|m| m.deleted.is_none())
+                    .filter(|m| m.deleted.is_none() && m.content.view_once.is_none())
                     .filter(|m| {
                         matches!(m.content.kind, MsgKind::Image | MsgKind::Media)
                             || !m.content.attachments.is_empty()
@@ -2024,7 +2064,8 @@ impl ChatStore {
                 known.content.wa_media = message.content.wa_media;
             }
             // Before every attachment, their kinds and quote authors were.
-            if known.content.attachments.len() < message.content.attachments.len()
+            // A view-once message's, once opened, never come back.
+            if known.content.view_once.is_none() && known.content.attachments.len() < message.content.attachments.len()
                 || known.content.attachments.iter().any(|a| a.kind.is_empty())
                     && known.content.attachments.len() == message.content.attachments.len()
             {
@@ -3533,22 +3574,19 @@ impl ChatStore {
                 }
             }),
             status: m.status,
-            has_media: !m.content.attachments.is_empty() || m.content.wa_media.is_some(),
-            attachments: m
-                .content
-                .attachments
-                .iter()
-                .map(|a| AttachmentDto {
-                    kind: a.kind().to_string(),
-                    mime: a.mime.clone(),
-                    file_name: a.file_name.clone(),
-                    size: a.size,
-                    width: Some(a.width).filter(|w| *w > 0),
-                    height: Some(a.height).filter(|h| *h > 0),
-                    sticker_id: None,
-                })
-                .chain(m.content.wa_media.as_ref().and_then(CdnRef::attachment))
-                .collect(),
+            // A view-once file is only reached through `view_once`, so no
+            // preview, gallery or download fetches it.
+            has_media: m.content.view_once.is_none() && (!m.content.attachments.is_empty() || m.content.wa_media.is_some()),
+            attachments: if m.content.view_once.is_some() {
+                Vec::new()
+            } else {
+                m.content
+                    .attachments
+                    .iter()
+                    .map(attachment_dto)
+                    .chain(m.content.wa_media.as_ref().and_then(CdnRef::attachment))
+                    .collect()
+            },
             media_width: photo.map(|r| r.width).filter(|w| *w > 0),
             media_height: photo.map(|r| r.height).filter(|h| *h > 0),
             hd: m.content.hd,
@@ -3576,7 +3614,33 @@ impl ChatStore {
                 publisher: p.publisher.clone(),
                 count: p.stickers.iter().filter(|s| !s.lottie).count(),
             }),
+            view_once: m.content.view_once.filter(|_| m.deleted.is_none()).map(|state| ViewOnceDto {
+                state,
+                attachment: (state == ViewOnce::Unopened).then(|| m.content.attachments.first().map(attachment_dto)).flatten(),
+            }),
         }
+    }
+
+    /// Opens a view-once message for good: it is marked viewed and its
+    /// attachments forgotten. Returns it as the UI sees it now, with the
+    /// attachments it had, whose files should go; None when it was not
+    /// waiting to be opened.
+    pub fn view_once_opened(&mut self, chat: &str, id: &str) -> Option<(MessageDto, Vec<MediaRef>)> {
+        let chat_id = self.canonical(chat);
+        let message = self.chats.get_mut(&chat_id)?.messages.iter_mut().find(|m| m.id == id)?;
+        if message.content.view_once != Some(ViewOnce::Unopened) {
+            return None;
+        }
+        message.content.view_once = Some(ViewOnce::Viewed);
+        let files = std::mem::take(&mut message.content.attachments);
+        let message = message.clone();
+        Some((self.to_dto(&chat_id, &message), files))
+    }
+
+    /// Whether a message is view-once, so its file can't be saved, opened
+    /// elsewhere or forwarded.
+    pub fn is_view_once(&self, chat: &str, id: &str) -> bool {
+        self.find_message(chat, id).is_some_and(|(_, m)| m.content.view_once.is_some())
     }
 
     /// A timer change as the chat list says it.
@@ -4144,6 +4208,43 @@ mod tests {
         let shown = store.set_poll_vote(chat, "p", chat, Vec::new(), 30).unwrap().poll.unwrap();
         assert_eq!(shown.voters, 1, "a vote taken back");
         assert!(store.set_poll_vote(chat, "p", chat, vec![1], 25).is_none(), "and not brought back by an older one");
+    }
+
+    #[test]
+    fn a_view_once_message_opens_once_and_stays_opened() {
+        let mut store = ChatStore::default();
+        let chat = "3f1c0e3a-0000-4000-8000-000000000001";
+        let photo = MediaRef {
+            mime: "image/jpeg".into(),
+            cdn: 3,
+            cdn_key: "k".into(),
+            key: "00".into(),
+            size: 10,
+            kind: "image".into(),
+            file_name: None,
+            width: 0,
+            height: 0,
+        };
+        let arrive = || {
+            let mut m = incoming(chat, "v", 1, false);
+            m.message.content = Content::media(MsgKind::Media, "View-once photo", None);
+            m.message.content.attachments = vec![photo.clone()];
+            m.message.content.view_once = Some(ViewOnce::Unopened);
+            m
+        };
+        let shown = store.ingest(arrive(), false).expect("kept");
+        assert!(!shown.has_media && shown.attachments.is_empty(), "no preview or gallery reaches the file");
+        let once = shown.view_once.expect("view-once");
+        assert!(once.state == ViewOnce::Unopened && once.attachment.is_some());
+        assert!(store.media(chat, "v", 0).is_some(), "it can be fetched to be looked at");
+        assert!(store.is_view_once(chat, "v"));
+        let (opened, files) = store.view_once_opened(chat, "v").expect("opened");
+        assert_eq!(files.len(), 1);
+        let once = opened.view_once.expect("still view-once");
+        assert!(once.state == ViewOnce::Viewed && once.attachment.is_none());
+        assert!(store.view_once_opened(chat, "v").is_none(), "only once");
+        store.ingest(arrive(), false);
+        assert!(store.media(chat, "v", 0).is_none(), "a replay doesn't bring the file back");
     }
 
     #[test]

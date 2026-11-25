@@ -40,6 +40,13 @@ export interface LinkPreview {
 export type AttachmentKind = "image" | "gif" | "video" | "voice" | "audio" | "sticker" | "file";
 
 /** One file sent with a message. It is fetched by its index with `mediaUrl`. */
+/** Where a view-once message stands: theirs to open, opened, or ours (which we can't open either). */
+export interface ViewOnce {
+  state: "unopened" | "viewed" | "sent";
+  /** The file, while it can still be opened; fetched as the message's first. */
+  attachment?: Attachment;
+}
+
 export interface Attachment {
   kind: AttachmentKind;
   mime: string;
@@ -146,6 +153,8 @@ export interface Message {
   poll?: Poll;
   /** A sticker pack shared in the chat (WhatsApp), which can be added to the library. */
   stickerPack?: SharedStickerPack;
+  /** A photo or video that opens once (Signal), shown as its own bubble instead of the picture. */
+  viewOnce?: ViewOnce;
   /** Not a message: the chat's disappearing-message timer changed to this many seconds (0 is off). */
   timer?: number;
   /** Seconds it lasts once seen, in a chat with disappearing messages. */
@@ -744,6 +753,8 @@ export interface ChatBackend {
   respondRequest?(chatId: string, action: RequestAnswer): Promise<void>;
   /** Sets the disappearing-message timer, in seconds (0 turns it off); returns the line saying so. */
   setDisappearing?(chatId: string, secs: number): Promise<Message>;
+  /** A view-once message was looked at and closed: it goes, here and on the other devices. */
+  viewOnceViewed?(chatId: string, messageId: string): Promise<Message>;
   /** Deletes a chat and its messages. */
   deleteChat?(chatId: string): Promise<void>;
   /** Empties a chat of its messages, keeping it in the list; starred ones stay when `keepStarred`. */

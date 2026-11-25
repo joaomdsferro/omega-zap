@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
+import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { hasSpoilers, isWhatsApp, type AccountId } from "../accounts/accounts";
 import type { DeliveryStatus, GroupMember, LinkPreview, Message, ReplyQuote } from "../backend";
 import { authorColor } from "../lib/avatar";
@@ -34,6 +34,7 @@ import {
   StarIcon,
   Ticks,
   TrashIcon,
+  ViewOnceIcon,
 } from "./Icons";
 import { PopupMenu } from "./PopupMenu";
 import type { MenuAction, MenuEntry } from "./PopupMenu";
@@ -58,6 +59,8 @@ interface MessageBubbleProps {
   loadLinkThumbnail?: (message: Message) => Promise<string>;
   /** Opens a photo or video full-window; `index` picks the attachment. */
   onOpenPhoto?: (message: Message, index: number) => void;
+  /** Opens a view-once photo or video, which then goes. */
+  onOpenViewOnce?: (message: Message) => void;
   /** The message `replyTo` quotes, when it is loaded here: a photo shows in the quote and opens from it. */
   quoted?: Message;
   onReact?: (message: Message, emoji: string) => void;
@@ -340,6 +343,35 @@ function QuoteThumb({ message, index, video, loadMedia }: { message: Message; in
   );
 }
 
+/** A view-once photo or video: opened from here, once; then only "Viewed" is left, as on Signal. */
+function ViewOnceCard({ message, onOpen, spacer }: { message: Message; onOpen?: () => void; spacer: ReactNode }) {
+  const state = message.viewOnce!.state;
+  const what = message.viewOnce?.attachment?.kind === "video" || message.mediaLabel?.endsWith("video") ? "Video" : "Photo";
+  const label = state === "viewed" ? "Viewed" : what;
+  const body = (
+    <>
+      <ViewOnceIcon size={22} className={state === "unopened" ? "shrink-0 text-(--accent)" : "shrink-0 text-(--bubble-meta)"} />
+      <span className={state === "viewed" ? "text-(--text-secondary)" : ""}>{label}</span>
+      {spacer}
+    </>
+  );
+  return onOpen ? (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`View-once ${what.toLowerCase()}, opens once`}
+      title="Opens once, then it's gone"
+      className="mb-0.5 flex items-center gap-2 rounded-md px-1 py-1 text-[14.2px] font-medium text-(--text-primary) hover:bg-(--hover-bg) focus-visible:outline-2 focus-visible:outline-(--accent)"
+    >
+      {body}
+    </button>
+  ) : (
+    <p className="mb-0.5 flex items-center gap-2 px-1 py-1 text-[14.2px]" aria-label={state === "viewed" ? `View-once ${what.toLowerCase()}, viewed` : `View-once ${what.toLowerCase()}`}>
+      {body}
+    </p>
+  );
+}
+
 function Quote({ quote, onJumpTo, quoted, loadMedia, onOpenPhoto, spoilers }: {
   quote: ReplyQuote;
   spoilers?: boolean;
@@ -419,7 +451,7 @@ const LONG_PRESS_MS = 450;
 /** WhatsApp's forwarding score from which a message counts as forwarded many times. */
 const FORWARDED_MANY = 5;
 
-export const MessageBubble = memo(function MessageBubble({ message, account, showAuthor, sender, tail, loadMedia, openMedia, loadLinkThumbnail, onOpenPhoto, quoted, onReact, onStar, onReply, onForward, onDelete, onJumpTo, onOpenPerson, flash, highlight, pinned, onEdit, onPin, onSelect, onVote, onAddPack, onMessageContact, moreActions, onRetry }: MessageBubbleProps) {
+export const MessageBubble = memo(function MessageBubble({ message, account, showAuthor, sender, tail, loadMedia, openMedia, loadLinkThumbnail, onOpenPhoto, onOpenViewOnce, quoted, onReact, onStar, onReply, onForward, onDelete, onJumpTo, onOpenPerson, flash, highlight, pinned, onEdit, onPin, onSelect, onVote, onAddPack, onMessageContact, moreActions, onRetry }: MessageBubbleProps) {
   const { settings } = useSettings();
   const [picking, setPicking] = useState(false);
   // The reactions' details, opened from their pill.
@@ -759,7 +791,15 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
 
         {message.contacts?.length && !deleted ? <ContactCards cards={message.contacts} onMessage={onMessageContact} /> : null}
 
-        {message.kind === "media" && !message.attachments?.length && !shared ? (
+        {message.viewOnce && !deleted ? (
+          <ViewOnceCard
+            message={message}
+            onOpen={onOpenViewOnce && message.viewOnce.state === "unopened" ? () => onOpenViewOnce(message) : undefined}
+            spacer={metaSpacer}
+          />
+        ) : null}
+
+        {message.kind === "media" && !message.attachments?.length && !shared && !message.viewOnce ? (
           <div className="mb-1 flex items-center gap-3 rounded-md bg-(--quote-bg) px-3 py-2.5">
             <FileIcon size={26} className="shrink-0 text-(--icon)" />
             <span className="min-w-0 truncate text-[14px]">{message.mediaLabel ?? "Attachment"}</span>

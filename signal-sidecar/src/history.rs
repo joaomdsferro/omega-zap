@@ -418,6 +418,7 @@ async fn read(
                     delivery,
                     expires_in: item.expiresInMs.filter(|ms| *ms > 0).map(|ms| (ms / 1000) as u32),
                     expire_start: item.expireStartDate.filter(|ms| *ms > 0),
+                    view_once: matches!(item.item, Some(proto::chat_item::Item::ViewOnceMessage(_))),
                 });
                 edit.into_iter().for_each(&mut *emit);
                 reactions.into_iter().for_each(&mut *emit);
