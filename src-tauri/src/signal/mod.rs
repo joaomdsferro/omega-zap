@@ -85,6 +85,18 @@ enum BridgeEvent {
         /// ACIs; older bridges leave them out.
         #[serde(default)]
         members: Vec<String>,
+        /// The rest, except from the imported history.
+        #[serde(default)]
+        details: Option<GroupDetails>,
+    },
+    /// What someone changed in a group, each a line in the chat.
+    GroupChange {
+        chat: String,
+        editor: Option<String>,
+        ts: i64,
+        changes: Vec<crate::store::GroupNote>,
+        #[serde(default)]
+        history: bool,
     },
     Message {
         chat: String,
@@ -285,6 +297,19 @@ fn media_file_name(media: &MediaRef) -> String {
 /// Refuses the "Signal" chat, which only Signal writes to.
 /// A line saying someone set a chat's disappearing-message timer; `sender`
 /// is `None` for us.
+/// What a group is besides its name and members, as the bridge reports it.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GroupDetails {
+    admins: Vec<String>,
+    description: Option<String>,
+    invited: Vec<String>,
+    requesting: Vec<String>,
+    locked: bool,
+    add_locked: bool,
+    timer: u32,
+}
+
 fn timer_note(chat: &str, is_group: bool, sender: Option<String>, id: String, ts: i64, secs: u32) -> Incoming {
     let from_me = sender.is_none();
     Incoming {
@@ -1687,17 +1712,52 @@ impl SignalManager {
                 drop(store);
                 self.mark_dirty();
             }
-            BridgeEvent::Group { id, name, members } => {
+            BridgeEvent::Group { id, name, members, details } => {
                 let mut store = lock(&self.store);
                 store.set_group_name(&id, &name);
+                let admins = details.as_ref().map(|d| d.admins.as_slice()).unwrap_or_default();
                 if !members.is_empty() {
                     let members: Vec<_> = members
                         .into_iter()
-                        .map(|id| crate::store::GroupMember { id, pn: None, lid: None, admin: false, super_admin: false })
+                        .map(|member| crate::store::GroupMember {
+                            admin: admins.contains(&member),
+                            id: member,
+                            pn: None,
+                            lid: None,
+                            super_admin: false,
+                        })
                         .collect();
                     store.set_group_participants(&id, &members);
                 }
+                if let Some(details) = details {
+                    store.set_group_facts(
+                        &id,
+                        crate::store::GroupFacts { description: details.description, created_ms: None, creator: None, locked: details.locked },
+                    );
+                    store.set_group_waiting(&id, details.invited, details.requesting, details.add_locked);
+                    // The group's own timer is the one that holds.
+                    store.set_timer(&id, true, details.timer, now_ms());
+                }
                 drop(store);
+                let _ = self.app.emit("signal://group", &id);
+                self.mark_dirty();
+            }
+            BridgeEvent::GroupChange { chat, editor, ts, changes, history } => {
+                let from_me = editor.as_deref().is_some_and(|e| lock(&self.store).own_id() == Some(e));
+                let short = editor.as_deref().map_or("", |e| e.get(..8).unwrap_or(e)).to_string();
+                for (index, note) in changes.into_iter().enumerate() {
+                    if note.kind == "avatar" {
+                        lock(&self.store).avatar_stale(&chat);
+                    }
+                    let mut incoming = timer_note(&chat, true, if from_me { None } else { editor.clone() }, format!("{ts}-{short}-g{index}"), ts, 0);
+                    incoming.message.content = Content::group_note(note);
+                    let dto = lock(&self.store).ingest(incoming, false);
+                    if let Some(dto) = dto
+                        && !history
+                    {
+                        let _ = self.app.emit("signal://message", dto);
+                    }
+                }
                 self.mark_dirty();
             }
             BridgeEvent::Message { chat, is_group, sender, from_me, ts, kind, text, media_label, quote, attachments, history, delivery, expires_in, expire_start, view_once } => {
@@ -1745,6 +1805,7 @@ impl SignalManager {
                     hd: false,
                     text_links: Vec::new(),
                     view_once,
+                    group_note: None,
                 };
                 let id = if from_me { ts.to_string() } else { self.message_id(&sender, ts) };
                 let incoming = Incoming {

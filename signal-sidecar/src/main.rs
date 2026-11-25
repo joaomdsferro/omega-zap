@@ -337,7 +337,17 @@ enum Event {
     /// `saved` names come from the phone's contact list, the others from profiles.
     Contact { id: String, name: String, saved: bool },
     /// `members` are ACIs.
-    Group { id: String, name: String, members: Vec<String> },
+    /// A group as it stands now, sent again whenever its revision moves.
+    /// The imported history names groups only, without `details`.
+    Group {
+        id: String,
+        name: String,
+        members: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<GroupDetails>,
+    },
+    /// What someone changed in a group, each change a line in the chat.
+    GroupChange { chat: String, editor: Option<String>, ts: u64, changes: Vec<GroupNote>, history: bool },
     Message {
         chat: String,
         is_group: bool,
@@ -459,6 +469,35 @@ fn thread_of(content: &Content) -> Option<Thread> {
         only.destination_service_id.as_deref(),
     )?;
     Some(Thread::Contact(id))
+}
+
+/// What a group is besides its name and members.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupDetails {
+    admins: Vec<String>,
+    description: Option<String>,
+    /// Invited and not joined yet (ACIs, or PNIs for a phone number).
+    invited: Vec<String>,
+    /// Asked to join through the link, waiting for an admin.
+    requesting: Vec<String>,
+    /// Only admins can change the name, picture, description and timer.
+    locked: bool,
+    /// Only admins can add people.
+    add_locked: bool,
+    /// The disappearing-message timer, in seconds; 0 is off.
+    timer: u32,
+}
+
+/// One change to a group: what it was (`added`, `title`, …), who it was
+/// done to, when that isn't whoever made it, and what it became.
+#[derive(Serialize)]
+struct GroupNote {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    who: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
 }
 
 /// A look over part of a message's text, as Signal sends it.
@@ -765,7 +804,8 @@ struct Receiver {
     /// Replaying stored messages: what they report was already seen.
     history: bool,
     named: HashSet<Uuid>,
-    groups: HashSet<[u8; 32]>,
+    /// Groups told to the app, at the revision they were told at.
+    groups: HashMap<[u8; 32], u32>,
     /// Group master keys by the group id typing messages name groups with.
     group_ids: HashMap<[u8; 32], [u8; 32]>,
     /// The blocked list as the phone last sent it, kept whole (groups this
@@ -790,13 +830,130 @@ impl Receiver {
         let Ok(groups) = self.manager.store().groups().await else { return };
         let mut keys = Vec::new();
         for (key, group) in groups.flatten() {
-            self.groups.insert(key);
-            self.group_ids.insert(group_id(key), key);
             keys.extend(group.members.iter().map(|m| (Uuid::from(m.aci), m.profile_key)));
-            let members = group.members.iter().map(|m| Uuid::from(m.aci).to_string()).collect();
-            emit(Event::Group { id: chat_id(&Thread::Group(key)), name: group.title, members });
+            self.tell_group(key, group);
         }
         self.fill_keys(keys).await;
+    }
+
+    /// Tells the app how a group stands.
+    fn tell_group(&mut self, key: [u8; 32], group: presage::model::groups::Group) {
+        use presage::libsignal_service::groups_v2::{AccessRequired, Role};
+        self.groups.insert(key, group.revision);
+        self.group_ids.insert(group_id(key), key);
+        let admins_only = |access: Option<AccessRequired>| access == Some(AccessRequired::Administrator);
+        let access = group.access_control.as_ref();
+        let details = GroupDetails {
+            admins: group.members.iter().filter(|m| m.role == Role::Administrator).map(|m| Uuid::from(m.aci).to_string()).collect(),
+            description: group.description.clone().filter(|d| !d.trim().is_empty()),
+            invited: group.pending_members.iter().map(|m| m.uuid.to_string()).collect(),
+            requesting: group.requesting_members.iter().map(|m| Uuid::from(m.aci).to_string()).collect(),
+            locked: admins_only(access.map(|a| a.attributes)),
+            add_locked: admins_only(access.map(|a| a.members)),
+            timer: group.disappearing_messages_timer.as_ref().map_or(0, |t| t.duration),
+        };
+        emit(Event::Group {
+            id: chat_id(&Thread::Group(key)),
+            members: group.members.iter().map(|m| Uuid::from(m.aci).to_string()).collect(),
+            details: Some(details),
+            name: group.title,
+        });
+    }
+
+    /// Tells the app a group again when a message names a newer revision
+    /// than it was told, which presage has fetched by now.
+    async fn refresh_group(&mut self, key: [u8; 32], revision: u32) {
+        if self.groups.get(&key).is_some_and(|told| *told >= revision) {
+            return;
+        }
+        if let Ok(Some(group)) = self.manager.store().group(key).await
+            && group.revision >= revision
+        {
+            self.tell_group(key, group);
+        }
+    }
+
+    /// The changes a group update carries, as lines for the chat. A timer
+    /// change goes as the timer line one-to-one chats get.
+    fn group_change(&self, key: [u8; 32], bytes: &[u8], ts: u64) {
+        use presage::libsignal_service::groups_v2::{AccessRequired, GroupChange, GroupOperations, Role};
+        use presage::libsignal_service::prelude::ProtobufMessage;
+        let Ok(proto) = presage::libsignal_service::proto::GroupChange::decode(bytes) else { return };
+        let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key)));
+        let Ok(decoded) = operations.decrypt_group_change(proto) else { return };
+        let chat = chat_id(&Thread::Group(key));
+        let editor = Uuid::from(decoded.editor);
+        let by = |id: Uuid| if id == editor { None } else { Some(id.to_string()) };
+        let access = |a: AccessRequired| match a {
+            AccessRequired::Administrator => "admins",
+            AccessRequired::Unsatisfiable => "off",
+            _ => "members",
+        };
+        let note = |kind: &'static str, who: Option<String>, value: Option<String>| GroupNote { kind, who, value };
+        let mut notes = Vec::new();
+        for change in decoded.changes {
+            notes.push(match change {
+                GroupChange::NewMember(m) => match by(m.aci.into()) {
+                    None => note("joined", None, None),
+                    who => note("added", who, None),
+                },
+                GroupChange::DeleteMember(aci) => match by(aci.into()) {
+                    None => note("left", None, None),
+                    who => note("removed", who, None),
+                },
+                GroupChange::ModifyMemberRole { aci, role } => {
+                    note(if role == Role::Administrator { "promoted" } else { "demoted" }, Some(Uuid::from(aci).to_string()), None)
+                }
+                GroupChange::NewPendingMember(m) => note("invited", Some(m.address.raw_uuid().to_string()), None),
+                GroupChange::DeletePendingMember(id) => match by(id.raw_uuid()) {
+                    None => note("declined", None, None),
+                    who => note("uninvited", who, None),
+                },
+                GroupChange::PromotePendingMember { address, .. } => note("accepted", by(address.raw_uuid()), None),
+                GroupChange::Title(title) => note("title", None, Some(title)),
+                GroupChange::Avatar(avatar) => note("avatar", None, Some(if avatar.is_empty() { "removed" } else { "changed" }.into())),
+                GroupChange::Description(text) => note("description", None, text.filter(|t| !t.trim().is_empty())),
+                GroupChange::Timer(timer) => {
+                    emit(Event::Timer {
+                        chat: chat.clone(),
+                        is_group: true,
+                        sender: editor.to_string(),
+                        from_me: editor == self.me,
+                        ts,
+                        secs: timer.map_or(0, |t| t.duration),
+                        note: true,
+                        history: self.history,
+                    });
+                    continue;
+                }
+                GroupChange::AttributeAccess(a) => note("edit_access", None, Some(access(a).into())),
+                GroupChange::MemberAccess(a) => note("add_access", None, Some(access(a).into())),
+                GroupChange::InviteLinkAccess(a) => note(
+                    "link",
+                    None,
+                    Some(
+                        match a {
+                            AccessRequired::Any => "on",
+                            AccessRequired::Administrator => "approval",
+                            _ => "off",
+                        }
+                        .into(),
+                    ),
+                ),
+                GroupChange::NewRequestingMember(m) => note("requested", Some(Uuid::from(m.aci).to_string()), None),
+                GroupChange::DeleteRequestingMember(aci) => match by(aci.into()) {
+                    None => note("request_cancelled", None, None),
+                    who => note("request_denied", who, None),
+                },
+                GroupChange::PromoteRequestingMember { aci, .. } => note("approved", Some(Uuid::from(aci).to_string()), None),
+                GroupChange::AnnouncementOnly(on) => note("announcements", None, Some(if on { "on" } else { "off" }.into())),
+                GroupChange::TerminateGroup => note("ended", None, None),
+                _ => continue,
+            });
+        }
+        if !notes.is_empty() {
+            emit(Event::GroupChange { chat, editor: Some(editor.to_string()), ts, changes: notes, history: self.history });
+        }
     }
 
     /// Keeps the profile keys a group lists for its members, for the people
@@ -828,15 +985,12 @@ impl Receiver {
     }
 
     async fn announce_group(&mut self, key: [u8; 32]) {
-        if self.groups.contains(&key) {
+        if self.groups.contains_key(&key) {
             return;
         }
         if let Ok(Some(group)) = self.manager.store().group(key).await {
-            self.groups.insert(key);
-            self.group_ids.insert(group_id(key), key);
             let keys = group.members.iter().map(|m| (Uuid::from(m.aci), m.profile_key)).collect();
-            let members = group.members.iter().map(|m| Uuid::from(m.aci).to_string()).collect();
-            emit(Event::Group { id: chat_id(&Thread::Group(key)), name: group.title, members });
+            self.tell_group(key, group);
             self.fill_keys(keys).await;
         }
     }
@@ -878,6 +1032,12 @@ impl Receiver {
     }
 
     async fn data_message(&mut self, thread: &Thread, sender: ServiceId, from_me: bool, ts: u64, message: &DataMessage) {
+        if let (Thread::Group(key), Some(context)) = (thread, &message.group_v2) {
+            if let Some(change) = &context.group_change {
+                self.group_change(*key, change, ts);
+            }
+            self.refresh_group(*key, context.revision.unwrap_or(0)).await;
+        }
         if let Some(reaction) = &message.reaction {
             let (Some(target_author), Some(target_ts), Some(emoji)) = (
                 aci(&reaction.target_author_aci, &reaction.target_author_aci_binary),
@@ -1562,7 +1722,7 @@ async fn session(
         me,
         history: false,
         named: HashSet::new(),
-        groups: HashSet::new(),
+        groups: HashMap::new(),
         group_ids: HashMap::new(),
         blocklist: blocklist.clone(),
         keyed: HashSet::new(),

@@ -155,6 +155,8 @@ export interface Message {
   stickerPack?: SharedStickerPack;
   /** A photo or video that opens once (Signal), shown as its own bubble instead of the picture. */
   viewOnce?: ViewOnce;
+  /** Not a message: a change to the group, in words ("Ana added Rui"). */
+  notice?: string;
   /** Not a message: the chat's disappearing-message timer changed to this many seconds (0 is off). */
   timer?: number;
   /** Seconds it lasts once seen, in a chat with disappearing messages. */
@@ -325,6 +327,8 @@ export interface GroupInfo {
   left?: boolean;
   /** Only admins may change its name, description and picture. */
   infoLocked?: boolean;
+  /** What Signal keeps on top: who may add people, who is invited, who asked to join. */
+  permissions?: { addLocked: boolean; invited: number; requesting: string[] };
 }
 
 /** What admins can do to members of a group. */

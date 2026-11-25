@@ -25,7 +25,7 @@ import { canForward } from "./ForwardDialog";
 import { MessageBubble } from "./MessageBubble";
 import { PinnedBar } from "./PinnedBar";
 import { PinDialog } from "./PinDialog";
-import { BlockedIcon, CheckIcon, ChevronDownIcon, ClearIcon, CloseIcon, DownloadIcon, ExitIcon, FolderIcon, ForwardIcon, InfoIcon, MoreIcon, MuteIcon, PinIcon, SelectIcon, StarIcon, TimerIcon, TrashIcon } from "./Icons";
+import { BlockedIcon, CheckIcon, ChevronDownIcon, ClearIcon, CloseIcon, DownloadIcon, ExitIcon, FolderIcon, ForwardIcon, GroupIcon, InfoIcon, MoreIcon, MuteIcon, PinIcon, SelectIcon, StarIcon, TimerIcon, TrashIcon } from "./Icons";
 import { PopupMenu, type MenuEntry } from "./PopupMenu";
 import { ChatSearch, searchChat } from "./ChatSearch";
 import { searchWords } from "../lib/search";
@@ -953,6 +953,7 @@ export function ChatView({ chat, messages, subtitle, showAccount, canSend, canno
                   {pinLines(notes, day[index - 1], album ? album[album.length - 1] : message, setJumpTo)}
                   {(() => {
                 if (message.timer !== undefined) return <TimerLine message={message} name={chat.isGroup ? message.author : chat.name} />;
+                if (message.notice !== undefined) return <NoticeLine message={message} />;
                 const prev = day[index - 1];
                 const sender = senderOf(message, day[index + (album ? album.length : 1)]);
                 if (album) {
@@ -1586,6 +1587,24 @@ function TimerLine({ message, name }: { message: Message; name?: string }) {
         <span className="truncate">
           {who} {what}
         </span>
+        <time dateTime={message.sentAt} className="shrink-0 tabular-nums opacity-75">
+          {formatMessageTime(message.sentAt)}
+        </time>
+      </span>
+    </div>
+  );
+}
+
+/** A change to a group, in the conversation, as Signal shows it: "Ana added Rui". */
+function NoticeLine({ message }: { message: Message }) {
+  return (
+    <div className="my-2 flex justify-center px-4">
+      <span
+        className="flex max-w-full items-center gap-1.5 rounded-[7.5px] bg-(--day-chip-bg) px-3 py-1.25 text-center text-[12.5px] text-(--day-chip-text)"
+        style={{ boxShadow: "var(--bubble-shadow)" }}
+      >
+        <GroupIcon size={14} className="shrink-0" />
+        <span className="min-w-0">{message.notice}</span>
         <time dateTime={message.sentAt} className="shrink-0 tabular-nums opacity-75">
           {formatMessageTime(message.sentAt)}
         </time>

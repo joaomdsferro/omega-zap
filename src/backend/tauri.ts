@@ -123,6 +123,7 @@ interface RawMessage {
   expiresIn?: number;
   expiresAt?: number | null;
   viewOnce?: { state: ViewOnce["state"]; attachment: RawMessage["attachments"][number] | null };
+  notice?: string;
 }
 
 interface RawGroupRef {
@@ -148,12 +149,16 @@ interface RawGroupInfo {
   isAdmin: boolean;
   left: boolean;
   infoLocked: boolean;
+  addLocked?: boolean;
+  invited?: number;
+  requesting?: string[];
 }
 
 function toGroupInfo(raw: RawGroupInfo, account: AccountId): GroupInfo {
   return {
     left: raw.left || undefined,
     infoLocked: raw.infoLocked || undefined,
+    permissions: account === "signal" ? { addLocked: Boolean(raw.addLocked), invited: raw.invited ?? 0, requesting: raw.requesting ?? [] } : undefined,
     id: raw.id,
     account,
     name: raw.name,
@@ -270,6 +275,7 @@ function toMessage(raw: RawMessage): Message {
     timer: raw.timer,
     expiresIn: raw.expiresIn,
     expiresAt: raw.expiresAt ?? undefined,
+    notice: raw.notice,
     viewOnce: raw.viewOnce
       ? { state: raw.viewOnce.state, attachment: raw.viewOnce.attachment ? toAttachment(raw.viewOnce.attachment) : undefined }
       : undefined,

@@ -305,6 +305,20 @@ pub struct Content {
     /// A photo or video that opens once (Signal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_once: Option<ViewOnce>,
+    /// Not a message but a change to the group, shown as a line (Signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_note: Option<GroupNote>,
+}
+
+/// One change to a group, by the message's author: what it was (`added`,
+/// `title`, …), who it was done to, and what it became.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GroupNote {
+    pub kind: String,
+    #[serde(default)]
+    pub who: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
 }
 
 /// Where a view-once message stands.
@@ -398,6 +412,11 @@ impl Content {
         Self { text: None, timer: Some(secs), ..Self::text("", None) }
     }
 
+    /// A line saying how a group changed.
+    pub fn group_note(note: GroupNote) -> Self {
+        Self { text: None, group_note: Some(note), ..Self::text("", None) }
+    }
+
     pub fn text(text: impl Into<String>, reply_to: Option<ReplyRef>) -> Self {
         Self {
             kind: MsgKind::Text,
@@ -420,6 +439,7 @@ impl Content {
             hd: false,
             text_links: Vec::new(),
             view_once: None,
+            group_note: None,
         }
     }
 
@@ -445,6 +465,7 @@ impl Content {
             hd: false,
             text_links: Vec::new(),
             view_once: None,
+            group_note: None,
         }
     }
 
@@ -648,6 +669,12 @@ struct StoredChat {
     left: bool,
     /// Only the group's admins may change its name, description and picture.
     info_locked: bool,
+    /// Only the group's admins may add people (Signal).
+    add_locked: bool,
+    /// Invited to the group and not in it yet (Signal).
+    invited: Vec<String>,
+    /// Asked to join by the group's link, waiting for an admin (Signal).
+    requesting: Vec<String>,
     /// A message request: someone we don't know wrote first, and we haven't
     /// answered. Signal only.
     request: bool,
@@ -911,6 +938,9 @@ pub struct MessageDto {
     pub sticker_pack: Option<SharedPackDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view_once: Option<ViewOnceDto>,
+    /// Not a message: a change to the group, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// A disappearing-message timer in words, as Signal names its choices.
@@ -1058,6 +1088,12 @@ pub struct GroupInfoDto {
     pub left: bool,
     /// Only admins may change its name, description and picture.
     pub info_locked: bool,
+    /// Only admins may add people.
+    pub add_locked: bool,
+    /// How many are invited and not in it yet.
+    pub invited: u32,
+    /// Who asked to join by the group's link.
+    pub requesting: Vec<String>,
 }
 
 /// Someone in a group, as a group lookup names them.
@@ -1723,6 +1759,9 @@ impl ChatStore {
             is_admin: participants.iter().any(|m| m.is_me && m.admin),
             left: chat.is_some_and(|c| c.left),
             info_locked: chat.is_some_and(|c| c.info_locked),
+            add_locked: chat.is_some_and(|c| c.add_locked),
+            invited: chat.map_or(0, |c| c.invited.len() as u32),
+            requesting: chat.map(|c| c.requesting.iter().map(|r| self.display_name(r)).collect()).unwrap_or_default(),
             participants,
             id,
         }
@@ -1756,6 +1795,24 @@ impl ChatStore {
             }
         }
         Some(MessageInfoDto { sent_ms: message.ts_ms, is_group: stored.is_group, status: message.status, recipients })
+    }
+
+    /// Keeps who is invited to a group or asked to join it, and whether only
+    /// admins may add people (Signal).
+    pub fn set_group_waiting(&mut self, group: &str, invited: Vec<String>, requesting: Vec<String>, add_locked: bool) {
+        let requesting = requesting.iter().map(|r| self.canonical(r)).collect();
+        if let Some(chat) = self.chats.get_mut(&self.canonical(group)) {
+            chat.invited = invited;
+            chat.requesting = requesting;
+            chat.add_locked = add_locked;
+        }
+    }
+
+    /// Has a group's picture looked up again on the next round, after it changed.
+    pub fn avatar_stale(&mut self, chat: &str) {
+        if let Some(chat) = self.chats.get_mut(&self.canonical(chat)) {
+            chat.avatar_checked_ms = 0;
+        }
     }
 
     /// Keeps what a lookup of one group found beyond its members.
@@ -3447,6 +3504,7 @@ impl ChatStore {
                 let preview = last.map(|m| self.with_mentions(&deleted_or_preview(m)).0).unwrap_or_default();
                 let last_message = match last {
                     Some(m) if m.content.timer.is_some() => self.timer_line(m),
+                    Some(m) if m.content.group_note.is_some() => self.group_note_line(m).unwrap_or_default(),
                     Some(m) if chat.is_group && !m.from_me => match &m.author_jid {
                         Some(author) => format!("{}: {preview}", self.display_name(author)),
                         None => preview,
@@ -3614,6 +3672,7 @@ impl ChatStore {
                 publisher: p.publisher.clone(),
                 count: p.stickers.iter().filter(|s| !s.lottie).count(),
             }),
+            notice: self.group_note_line(m),
             view_once: m.content.view_once.filter(|_| m.deleted.is_none()).map(|state| ViewOnceDto {
                 state,
                 attachment: (state == ViewOnce::Unopened).then(|| m.content.attachments.first().map(attachment_dto)).flatten(),
@@ -3641,6 +3700,50 @@ impl ChatStore {
     /// elsewhere or forwarded.
     pub fn is_view_once(&self, chat: &str, id: &str) -> bool {
         self.find_message(chat, id).is_some_and(|(_, m)| m.content.view_once.is_some())
+    }
+
+    /// A change to a group in words, as Signal's apps say it: "Ana added Rui".
+    pub fn group_note_line(&self, m: &StoredMessage) -> Option<String> {
+        let note = m.content.group_note.as_ref()?;
+        let by = if m.from_me { "You".to_string() } else { m.author_jid.as_deref().map_or("Someone".into(), |a| self.display_name(a)) };
+        let who = || match note.who.as_deref().map(|w| self.display_name(w)) {
+            Some(name) if name == "You" => "you".to_string(),
+            Some(name) => name,
+            None => "someone".into(),
+        };
+        let value = note.value.as_deref().unwrap_or("");
+        let only = |v: &str| if v == "admins" { "Only admins" } else { "All members" };
+        Some(match note.kind.as_str() {
+            "added" => format!("{by} added {}", who()),
+            "joined" => format!("{by} joined the group"),
+            "left" => format!("{by} left the group"),
+            "removed" => format!("{by} removed {}", who()),
+            "promoted" => format!("{by} made {} an admin", who()),
+            "demoted" => format!("{by} revoked admin privileges from {}", who()),
+            "invited" => format!("{by} invited {} to the group", who()),
+            "declined" => format!("{by} declined the invitation to the group"),
+            "uninvited" => format!("{by} revoked the invitation for {}", who()),
+            "accepted" if note.who.is_some() => format!("{} joined the group", who()),
+            "accepted" => format!("{by} accepted an invitation to the group"),
+            "title" => format!("{by} changed the group name to “{value}”"),
+            "avatar" if value == "removed" => format!("{by} removed the group picture"),
+            "avatar" => format!("{by} changed the group picture"),
+            "description" if note.value.is_some() => format!("{by} changed the group description"),
+            "description" => format!("{by} removed the group description"),
+            "edit_access" => format!("{by} changed who can edit group info to “{}”", only(value)),
+            "add_access" => format!("{by} changed who can add members to “{}”", only(value)),
+            "link" if value == "on" => format!("{by} turned on the group link"),
+            "link" if value == "approval" => format!("{by} turned on the group link with admin approval"),
+            "link" => format!("{by} turned off the group link"),
+            "requested" => format!("{} asked to join through the group link", who()),
+            "request_cancelled" => format!("{by} canceled their request to join"),
+            "request_denied" => format!("{by} denied a request to join from {}", who()),
+            "approved" => format!("{by} approved a request to join from {}", who()),
+            "announcements" if value == "on" => format!("{by} changed the group settings to only allow admins to send messages"),
+            "announcements" => format!("{by} changed the group settings to allow all members to send messages"),
+            "ended" => format!("{by} ended the group"),
+            _ => return None,
+        })
     }
 
     /// A timer change as the chat list says it.
@@ -4208,6 +4311,26 @@ mod tests {
         let shown = store.set_poll_vote(chat, "p", chat, Vec::new(), 30).unwrap().poll.unwrap();
         assert_eq!(shown.voters, 1, "a vote taken back");
         assert!(store.set_poll_vote(chat, "p", chat, vec![1], 25).is_none(), "and not brought back by an older one");
+    }
+
+    #[test]
+    fn group_changes_read_as_signal_says_them() {
+        let mut store = ChatStore::default();
+        store.set_own_ids(["me-aci".to_string()]);
+        let group = "g.00ff";
+        let note = |id: &str, from_me: bool, kind: &str, who: Option<&str>, value: Option<&str>| {
+            let mut m = incoming(group, id, 1, from_me);
+            m.is_group = true;
+            m.sender = (!from_me).then(|| "ana-aci".to_string());
+            m.message.content = Content::group_note(GroupNote { kind: kind.into(), who: who.map(Into::into), value: value.map(Into::into) });
+            m
+        };
+        let line = |store: &mut ChatStore, m| store.ingest(m, false).and_then(|dto| dto.notice);
+        assert_eq!(line(&mut store, note("a", false, "added", Some("me-aci"), None)).as_deref(), Some("~Maya added you"));
+        assert_eq!(line(&mut store, note("b", true, "title", None, Some("Trip"))).as_deref(), Some("You changed the group name to “Trip”"));
+        assert_eq!(line(&mut store, note("c", false, "left", None, None)).as_deref(), Some("~Maya left the group"));
+        assert_eq!(line(&mut store, note("d", false, "edit_access", None, Some("admins"))).as_deref(), Some("~Maya changed who can edit group info to “Only admins”"));
+        assert!(line(&mut store, note("e", false, "something_new", None, None)).is_none(), "unknown changes say nothing");
     }
 
     #[test]
