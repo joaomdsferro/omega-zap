@@ -22,7 +22,7 @@ use grammers_client::session::updates::UpdatesLike;
 use grammers_client::update::Update;
 use grammers_client::{Client, InvocationError, SenderPool, SignInError, client::PasswordToken, tl};
 use tauri::async_runtime::JoinHandle;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager as _};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::account::{AccountState, AccountStatus, Me, lock, render_qr, secure_dir};
@@ -282,7 +282,12 @@ impl TgManager {
         });
 
         let session = Arc::new(TgSession::load(&self.dir.join(SESSION_FILE)));
-        let SenderPool { runner, handle, updates } = SenderPool::new(session.clone(), api_id);
+        // The phone's Devices list shows this computer under the chosen name.
+        let params = grammers_client::sender::ConnectionParams {
+            device_model: self.app.state::<crate::device_name::DeviceName>().full(),
+            ..Default::default()
+        };
+        let SenderPool { runner, handle, updates } = SenderPool::with_configuration(session.clone(), api_id, params);
         let client = Client::new(handle);
         *lock(&self.session) = Some(session.clone());
         *lock(&self.client) = Some(client.clone());

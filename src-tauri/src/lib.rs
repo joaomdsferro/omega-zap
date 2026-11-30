@@ -1,5 +1,6 @@
 mod account;
 mod badge_font;
+mod device_name;
 mod dropped;
 #[cfg(debug_assertions)]
 mod devfiles;
@@ -333,6 +334,7 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             loopback::start(dir.clone());
             app.manage(tray::Background::new(dir.clone()));
+            app.manage(device_name::DeviceName::new(dir.clone()));
             let signal = signal::SignalManager::new(app.handle().clone(), dir.join("signal"))?;
             let stickers = Arc::new(stickers::Central::open(&dir, &[wa::Kind::Personal.dir(&dir), wa::Kind::Business.dir(&dir)])?);
             app.manage(stickers.clone());
@@ -368,6 +370,8 @@ pub fn run() {
             dropped::read_dropped_file,
             loopback::media_server,
             account::pick_folder,
+            device_name::device_label,
+            device_name::set_device_label,
             wa::commands::wa_status,
             wa::commands::wa_start_linking,
             wa::commands::wa_cancel_linking,

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use whatsapp_rust::download::{DownloadParams, MediaDecryptionError, MediaType};
@@ -609,7 +609,7 @@ impl WaManager {
             .with_backend(backend)
             .with_device_props(
                 DevicePropsOverride::new()
-                    .with_os("Omega Zap")
+                    .with_os(self.app.state::<crate::device_name::DeviceName>().full())
                     .with_platform_type(wa::device_props::PlatformType::CHROME),
             )
             .with_event_delivery(EventDelivery::Ordered { capacity: 8192 })
@@ -1486,8 +1486,11 @@ impl WaManager {
         let Some(client) = self.client().await else {
             return;
         };
-        // Offline meanwhile: the next connection announces it.
-        if !client.is_socket_connected() || !client.is_logged_in() {
+        // Offline meanwhile: the next connection announces it. Right after
+        // linking, the name the server needs for presence is still on its way;
+        // its arrival announces again.
+        if !client.is_socket_connected() || !client.is_logged_in() || client.push_name().is_empty() {
+            self.announced.store(0, Ordering::Release);
             return;
         }
         let active = self.active.load(Ordering::Acquire);
@@ -2392,6 +2395,11 @@ impl WaManager {
                 self.sync_participants(generation, client.clone());
                 self.sync_blocklist(generation, client.clone());
                 self.sync_avatars(generation, client);
+            }
+            Event::SelfPushNameUpdated(_) => {
+                self.remember_identity(&client);
+                let mgr = self.clone();
+                tauri::async_runtime::spawn(async move { mgr.announce_presence().await });
             }
             Event::Disconnected(_) if self.is_linked() => {
                 self.set_status(|s| s.state = WaState::Connecting);

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager as _};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
@@ -584,6 +584,8 @@ impl SignalManager {
             .arg(&session)
             // Read once by the bridge to open its encrypted store.
             .env("OMEGA_ZAP_DB_KEY", key)
+            // Only read while linking.
+            .env("OMEGA_ZAP_DEVICE_NAME", self.app.state::<crate::device_name::DeviceName>().full())
             .env("OMEGA_ZAP_RUNTIME_DIR", crate::vault::runtime_dir().map_err(|e| e.to_string())?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

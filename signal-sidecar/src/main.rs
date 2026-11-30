@@ -45,7 +45,6 @@ use tokio::sync::mpsc;
 
 type Signal = Manager<SqliteStore, Registered>;
 
-const DEVICE_NAME: &str = "Omega Zap";
 const USER_AGENT: &str = concat!("omega-zap-signal/", env!("CARGO_PKG_VERSION"));
 const GROUP_PREFIX: &str = "g.";
 const SEND_TIMEOUT: Duration = Duration::from_secs(45);
@@ -61,6 +60,11 @@ const KEY_SYNC_ATTEMPTS: u32 = 5;
 const QR_TTL_SECS: u64 = 90;
 /// How long linking keeps replacing expired codes before it gives up.
 const LINK_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// What the phone lists this computer as, unless the app names it.
+fn device_name() -> String {
+    std::env::var("OMEGA_ZAP_DEVICE_NAME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "Omega Zap".into())
+}
 
 /// DataMessage flags that mark protocol traffic instead of a chat message.
 const FLAG_END_SESSION: u32 = 1;
