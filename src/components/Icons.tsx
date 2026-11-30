@@ -40,6 +40,14 @@ export const WhatsAppIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** WhatsApp's bubble with a B, as the Business app marks itself. */
+export const WhatsAppBusinessIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M20 11.5a8 8 0 0 1-11.7 7.1L4 20l1.4-4.2A8 8 0 1 1 20 11.5z" />
+    <path d="M10.2 15V8h2.1a1.7 1.7 0 0 1 0 3.4h-2.1m0 0h2.5a1.8 1.8 0 0 1 0 3.6h-2.5" />
+  </Svg>
+);
+
 export const SignalIcon = (p: IconProps) => (
   <Svg {...p}>
     <path
@@ -52,6 +60,13 @@ export const SignalIcon = (p: IconProps) => (
       fill="currentColor"
       stroke="none"
     />
+  </Svg>
+);
+
+/** Telegram's paper plane. */
+export const TelegramIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M21 4 3 11.2l6.3 2.3L19 7l-7.7 8.1v5.1l3.3-3.6L18.6 20z" />
   </Svg>
 );
 
@@ -241,6 +256,20 @@ export const ForwardIcon = (p: IconProps) => (
   </Svg>
 );
 
+export const DownloadIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 4v11" />
+    <path d="m7 10 5 5 5-5" />
+    <path d="M5 20h14" />
+  </Svg>
+);
+
+export const FolderIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+  </Svg>
+);
+
 export const CopyIcon = (p: IconProps) => (
   <Svg {...p}>
     <rect x="8" y="8" width="12" height="12" rx="2" />
@@ -283,6 +312,14 @@ export const AddPersonIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** Two people: a group, and making one. */
+export const GroupIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="9" cy="8" r="3.5" />
+    <path d="M2.5 20a6.5 6.5 0 0 1 13 0M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18 14.4a6.5 6.5 0 0 1 3.5 5.6" />
+  </Svg>
+);
+
 /** The mark on a message its sender deleted, and blocking someone. */
 export const BlockedIcon = (p: IconProps) => (
   <Svg {...p}>
@@ -291,9 +328,37 @@ export const BlockedIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** Disappearing messages: a clock face whose rim fades into dots, as Signal draws it. */
+export const TimerIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 3a9 9 0 1 1-8.5 6" />
+    <path d="M12 7.5V12l3 2" />
+    <path d="M4.6 6.4h.01M7 4.2h.01" strokeWidth={2.4} />
+  </Svg>
+);
+
 export const MuteIcon = (p: IconProps) => (
   <Svg {...p}>
     <path d="M11 5 6 9H3v6h3l5 4zM22 9l-6 6M16 9l6 6" />
+  </Svg>
+);
+
+export const VolumeIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" />
+  </Svg>
+);
+
+/** Two corners pulling apart: show bigger. */
+export const ExpandIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" />
+  </Svg>
+);
+
+export const ShrinkIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />
   </Svg>
 );
 
@@ -308,6 +373,22 @@ export const PhoneLinkIcon = (p: IconProps) => (
   <Svg {...p}>
     <rect x="7" y="2.5" width="10" height="19" rx="2" />
     <path d="M11 18.5h2" />
+  </Svg>
+);
+
+export const PaletteIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.1 0 1.7-.8 1.7-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7h2a4.1 4.1 0 0 0 4.1-4.1C20.5 6.6 16.7 3.5 12 3.5z" />
+    <circle cx="7.5" cy="11.5" r="1" />
+    <circle cx="10" cy="7.5" r="1" />
+    <circle cx="14.5" cy="7.5" r="1" />
+  </Svg>
+);
+
+export const BellIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15z" />
+    <path d="M10 20.5a2 2 0 0 0 4 0" />
   </Svg>
 );
 
@@ -437,5 +518,104 @@ export const ClockIcon = (p: IconProps) => (
   <Svg {...p}>
     <circle cx="12" cy="12" r="9" />
     <path d="M12 7v5l3 2" />
+  </Svg>
+);
+
+/** Signal's Note to Self: a notepad. */
+export const NoteIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="5" y="3.5" width="14" height="17" rx="2.5" />
+    <path d="M8.5 8.5h7M8.5 12h7M8.5 15.5h4" />
+  </Svg>
+);
+
+/** The badge Signal gives its official chats: a white tick on a blue rosette. */
+export function OfficialBadge({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden className="shrink-0">
+      <path
+        fill="#2c6bed"
+        d="M12 1.5l2.4 1.8 3-.2 1 2.8 2.6 1.6-.7 2.9 1.2 2.7-2.2 2 .1 3-2.9.8-1.5 2.6-2.9-.9-2.6 1.4-2-2.2-3-.3-.6-2.9-2.4-1.8 1.1-2.8L2.6 9.5l2.2-2 .3-3 2.9-.6 1.6-2.5 2.6 1.1z"
+      />
+      <path d="M8 12.2l2.6 2.6L16 9.4" fill="none" stroke="#fff" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export const BoldIcon = (p: IconProps) => (
+  <Svg strokeWidth={2.4} {...p}>
+    <path d="M7 5h6a3.5 3.5 0 0 1 0 7H7zM7 12h7a3.5 3.5 0 0 1 0 7H7z" />
+  </Svg>
+);
+
+export const ItalicIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M10 5h8M6 19h8M14 5l-4 14" />
+  </Svg>
+);
+
+export const StrikeIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M4 12h16M16 7.5C15.4 5.6 13.8 5 12 5c-2.4 0-4 1.2-4 3 0 1.2.6 2.2 2.2 2.8M8 16.5c.6 1.9 2.2 2.5 4 2.5 2.4 0 4-1.3 4-3.1 0-.6-.1-1.1-.4-1.6" />
+  </Svg>
+);
+
+/** A dashed ring around a 1: media that opens once. */
+export const ViewOnceIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 3a9 9 0 0 1 9 9M21 12a9 9 0 0 1-9 9" />
+    <path d="M12 21a9 9 0 0 1-9-9M3 12a9 9 0 0 1 9-9" strokeDasharray="2.2 2.6" />
+    <path d="M10.5 9.5 12.5 8v8" />
+  </Svg>
+);
+
+/** An eye struck through: text hidden as a spoiler. */
+export const SpoilerIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 12s3.3-6 9-6c1.6 0 3 .5 4.2 1.2M21 12s-3.3 6-9 6c-1.6 0-3-.5-4.2-1.2" />
+    <path d="M9.9 14.1A3 3 0 0 1 14.1 9.9M4 20 20 4" />
+  </Svg>
+);
+
+export const CodeIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M9 8l-4 4 4 4M15 8l4 4-4 4" />
+  </Svg>
+);
+
+export const MonospaceIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
+    <path d="M7 10l2 2-2 2M11 14h5" />
+  </Svg>
+);
+
+export const QuoteIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M5 5v14M9.5 8h9.5M9.5 12h9.5M9.5 16h6" />
+  </Svg>
+);
+
+export const BulletsIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M10 7h9M10 12h9M10 17h9" />
+    <circle cx="5.5" cy="7" r="1.2" fill="currentColor" />
+    <circle cx="5.5" cy="12" r="1.2" fill="currentColor" />
+    <circle cx="5.5" cy="17" r="1.2" fill="currentColor" />
+  </Svg>
+);
+
+export const NumbersIcon = (p: IconProps) => (
+  <Svg strokeWidth={2} {...p}>
+    <path d="M10 7h9M10 12h9M10 17h9M4.5 5.5 6 4.5v5M4.5 14.5c.3-.6.9-1 1.5-1 .8 0 1.5.6 1.5 1.3 0 1.2-3 2.2-3 3.7h3" strokeWidth={1.5} />
+  </Svg>
+);
+
+/** "Aa" with a line under it: the formatting tools. */
+export const FormatIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 17 7.5 6 12 17M4.6 13.2h5.8" />
+    <path d="M18.5 11.5v5.5M18.5 13.6c0-1.4-1-2.1-2.2-2.1s-2.3.8-2.3 2.8 1 2.9 2.3 2.9 2.2-.8 2.2-2.2" />
+    <path d="M3 20.5h18" />
   </Svg>
 );

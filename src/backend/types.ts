@@ -40,6 +40,13 @@ export interface LinkPreview {
 export type AttachmentKind = "image" | "gif" | "video" | "voice" | "audio" | "sticker" | "file";
 
 /** One file sent with a message. It is fetched by its index with `mediaUrl`. */
+/** Where a view-once message stands: theirs to open, opened, or ours (which we can't open either). */
+export interface ViewOnce {
+  state: "unopened" | "viewed" | "sent";
+  /** The file, while it can still be opened; fetched as the message's first. */
+  attachment?: Attachment;
+}
+
 export interface Attachment {
   kind: AttachmentKind;
   mime: string;
@@ -112,6 +119,14 @@ export interface Message {
   replyTo?: ReplyQuote;
   /** People `text` mentions, written there as "@Name". */
   mentions?: Mention[];
+  /** Words in `text` that link somewhere else (Telegram's text links). */
+  textLinks?: TextLink[];
+  /**
+   * A message of ours still in this app's outbox: "sending" while it waits
+   * its turn or goes, "failed" when the network refused it. It has a local
+   * id until it is sent, so nothing else can be done to it before then.
+   */
+  outbox?: "sending" | "failed";
   /** Who sent it, when it is someone else. */
   authorId?: string;
   status?: DeliveryStatus;
@@ -124,6 +139,8 @@ export interface Message {
   /** The attachment's size in pixels, when known before it is fetched. */
   mediaWidth?: number;
   mediaHeight?: number;
+  /** The photo or video is the HD version the sender chose (WhatsApp). */
+  hd?: boolean;
   linkPreview?: LinkPreview;
   reactions?: ReactionCount[];
   starred?: boolean;
@@ -134,6 +151,18 @@ export interface Message {
   place?: Place;
   contacts?: ContactCard[];
   poll?: Poll;
+  /** A sticker pack shared in the chat (WhatsApp), which can be added to the library. */
+  stickerPack?: SharedStickerPack;
+  /** A photo or video that opens once (Signal), shown as its own bubble instead of the picture. */
+  viewOnce?: ViewOnce;
+  /** Not a message: a change to the group, in words ("Ana added Rui"). */
+  notice?: string;
+  /** Not a message: the chat's disappearing-message timer changed to this many seconds (0 is off). */
+  timer?: number;
+  /** Seconds it lasts once seen, in a chat with disappearing messages. */
+  expiresIn?: number;
+  /** When it goes, in ms since the epoch, once its countdown started. */
+  expiresAt?: number;
 }
 
 export interface Chat {
@@ -162,11 +191,21 @@ export interface Chat {
   lastSeen?: string;
   /** Who is typing or recording right now, as the list says it ("typing…"). */
   typing?: string;
+  /** In a group, the name of who is typing, for the bubble in the chat. */
+  typingWho?: string;
   favorite?: boolean;
   /** Ids of the custom lists the chat is in. */
   lists?: string[];
   /** We blocked them. */
   blocked?: boolean;
+  /** A message request: someone we don't know wrote first (Signal). */
+  request?: boolean;
+  /** The disappearing-message timer, in seconds, when it is on. */
+  disappearing?: number;
+  /** Our own chat, with ourselves: named "<our name> (You)". */
+  isMe?: boolean;
+  /** The latest reaction, when it came after the last message: "Reacted ❤️ to “Hi”". */
+  reactionPreview?: string;
   /** A group we are no longer in. */
   left?: boolean;
   /** Its messages were cleared: none are coming from the phone. */
@@ -180,6 +219,13 @@ export interface CustomList {
 }
 
 /** Someone a new chat can be started with. */
+/** Part of a message's text that opens `url`; `start` and `length` in UTF-16 units. */
+export interface TextLink {
+  start: number;
+  length: number;
+  url: string;
+}
+
 export interface Mention {
   /** "@Name", as it appears in the text. */
   text: string;
@@ -236,6 +282,25 @@ export interface GroupMember {
   about?: string;
 }
 
+/** One person a message of ours went to, and when they got and read it. */
+export interface Recipient {
+  id: string;
+  name: string;
+  avatarUrl?: string;
+  avatarHue: number;
+  deliveredAt?: number;
+  readAt?: number;
+}
+
+/** Who got and read a message of ours, for its info panel. */
+export interface MessageInfo {
+  sentAt: number;
+  isGroup: boolean;
+  status?: DeliveryStatus;
+  /** Those whose receipts came, then, in a group, the members still to get it. */
+  recipients: Recipient[];
+}
+
 /** A group's info. */
 export interface GroupInfo {
   id: string;
@@ -262,6 +327,8 @@ export interface GroupInfo {
   left?: boolean;
   /** Only admins may change its name, description and picture. */
   infoLocked?: boolean;
+  /** What Signal keeps on top: who may add people, who is invited, who asked to join. */
+  permissions?: { addLocked: boolean; invited: number; requesting: string[] };
 }
 
 /** What admins can do to members of a group. */
@@ -342,6 +409,9 @@ export type BackendEvent =
 
 /** What we are doing in the message box, for the other side to see. */
 export type TypingState = "typing" | "recording" | "paused";
+
+/** How a message request is answered. */
+export type RequestAnswer = "accept" | "delete" | "block";
 
 /** Who sees our last seen, online and read receipts, as WhatsApp names the values. */
 export interface Privacy {
@@ -441,7 +511,50 @@ export type OutgoingMedia =
   /** A sticker found on KLIPY. */
   | { kind: "found-sticker"; pick: StickerPick }
   | { kind: "gif"; pick: GifPick }
-  | { kind: "recent-gif"; id: string };
+  | { kind: "recent-gif"; id: string }
+  /** The voice message being recorded with `Backend.voice`. */
+  | { kind: "voice" };
+
+/** How a voice recording is going: its length so far, and how loud the last moment was (0–1). */
+export interface VoiceLevel {
+  ms: number;
+  level: number;
+}
+
+/** A microphone that can be picked to record with. */
+export interface Microphone {
+  id: string;
+  name: string;
+}
+
+/**
+ * Records voice messages from the microphone, one at a time; sent with
+ * `sendMedia({ kind: "voice" })`. A recording whose send failed is kept, to
+ * listen to and send again, until the next start or a cancel.
+ */
+export interface VoiceRecorder {
+  /** Records from `microphone` (an id from `microphones`), or the system's when absent or gone. */
+  start(microphone?: string | null): Promise<void>;
+  pause(paused: boolean): Promise<void>;
+  /** Throws the recording away. */
+  cancel(): Promise<void>;
+  /** The recording so far, as an Ogg Opus file, to listen to. */
+  preview(): Promise<Blob>;
+  /** The microphones that can be picked; empty where only the system's can be used. */
+  microphones(): Promise<Microphone[]>;
+  /** Tells how the recording goes, about every 100 ms; returns the way to stop listening. */
+  onLevel(listener: (level: VoiceLevel) => void): () => void;
+  /** Tells when the microphone failed mid-recording, which ends it. */
+  onError(listener: (message: string) => void): () => void;
+}
+
+export interface SharedStickerPack {
+  id: string;
+  name: string;
+  publisher: string;
+  /** Stickers that can be added here. */
+  count: number;
+}
 
 /** A sticker in the library, or the one in a message. */
 export type StickerTarget = { id: string } | { chatId: string; messageId: string };
@@ -461,11 +574,89 @@ export interface StickerShelf {
   renamePack(id: string, name: string): Promise<void>;
   addToPack(packId: string, target: StickerTarget): Promise<void>;
   removeFromPack(packId: string, id: string): Promise<void>;
+  /** Moves a sticker of one of our packs to place `to` in it. */
+  moveInPack?(packId: string, id: string, to: number): Promise<void>;
+  /** What the library holds and takes on disk. */
+  info?(): Promise<LibraryInfo>;
+  /** Whether a picture moves, and for how long (GIF and WebP; the UI knows its videos itself). */
+  probe?(picture: Blob): Promise<PictureProbe>;
+  /** Makes a sticker as the editor set it up and keeps it in a pack; returns the pack's id. */
+  make?(sticker: MadeSticker): Promise<string>;
+  /** Makes a GIF (an mp4, as WhatsApp sends them) from frames as the editor set it up, kept with the GIFs. */
+  makeGif?(gif: MadeGif): Promise<void>;
   /** Makes a sticker from a picture and puts it in one of our packs. */
   addNewSticker(packId: string, picture: Blob): Promise<void>;
   /** Puts a sticker found by search in one of our packs. */
   addFoundSticker(packId: string, pick: StickerPick): Promise<void>;
+  /** Adds the sticker pack shared in a message as a pack of ours; returns its id. */
+  addSharedPack?(chatId: string, messageId: string): Promise<string>;
   /** Called whenever the library changes, here or on the phone. */
+  subscribe(listener: () => void): () => void;
+  /**
+   * Only the library's stickers can be sent here: no GIFs, no search results
+   * and no new pictures (they are still kept in packs).
+   */
+  libraryOnly?: boolean;
+  /** Where the library is another network's: its packs made into this one's (Signal). */
+  network?: StickerNetwork;
+}
+
+export interface PictureProbe {
+  width: number;
+  height: number;
+  animated: boolean;
+  durationMs: number;
+}
+
+/** A sticker made in the editor, to render and keep. */
+export interface MadeSticker {
+  /** The picture, GIF or WebP as chosen, or a video's frames (PNG) with how long each shows. */
+  source: { file: Blob } | { frames: Blob[]; frameMs: number[] };
+  /** The part of the source that fills the square, in fractions of its width and height: x, y, width, height. */
+  crop: [number, number, number, number];
+  /** White outline width, in pixels of the 512 square; 0 for none. */
+  outline: number;
+  startMs: number;
+  endMs?: number;
+  /** A 512 square drawn over it: the caption. */
+  overlay?: Blob;
+  emojis: string[];
+  /** One of our packs, or a new pack's name. */
+  pack?: string;
+  newPack?: string;
+}
+
+/** A GIF from the editor: the part of an animation or a video kept, and the caption drawn over it at the frame's shape. */
+export type MadeGif = Pick<MadeSticker, "source" | "startMs" | "endMs" | "overlay">;
+
+export interface LibraryInfo {
+  stickers: number;
+  packs: number;
+  gifs: number;
+  /** On disk, encrypted. */
+  bytes: number;
+}
+
+/** Favorites or a pack of the library, as it stands on another network. */
+export interface NetworkPack {
+  /** `favorites` or the library pack's id. */
+  source: string;
+  title: string;
+  /** Stickers in it now (up to what a pack there holds). */
+  count: number;
+  /** How many of those the pack there has; 0 before it is made. */
+  onNetwork: number;
+  /** The link that adds the pack there, once made. */
+  url?: string;
+  uploading: boolean;
+}
+
+/** The library's packs made into another network's packs, which then show on the phone too. */
+export interface StickerNetwork {
+  name: string;
+  packs(): Promise<NetworkPack[]>;
+  /** Makes Favorites or a pack a pack there, replacing one made before, and adds it on the phone. */
+  upload(source: string): Promise<void>;
   subscribe(listener: () => void): () => void;
 }
 
@@ -486,15 +677,18 @@ export interface ChatBackend {
   /**
    * Sends a text, quoting the message `replyTo` when given, with a card for
    * its link when given. `forwarded` is the forwarding score of a message
-   * sent on from another chat.
+   * sent on from another chat. `mentions` are the people picked in the
+   * text, written there as "@Name".
    */
-  sendText(chatId: string, text: string, replyTo?: string, link?: OutgoingLink, forwarded?: number): Promise<Message>;
+  sendText(chatId: string, text: string, replyTo?: string, link?: OutgoingLink, forwarded?: number, mentions?: Mention[]): Promise<Message>;
   /** Sends a sticker or GIF. */
   sendMedia?(chatId: string, item: OutgoingMedia, replyTo?: string): Promise<Message>;
   /** Stickers kept to send; absent where stickers can't be sent. */
   readonly stickers?: StickerShelf;
-  /** Uploads a file and sends it, with `caption` under it. */
-  sendFile?(chatId: string, file: File, caption?: string, replyTo?: string, forwarded?: number): Promise<Message>;
+  /** Records voice messages; absent where they can't be sent. */
+  readonly voice?: VoiceRecorder;
+  /** Uploads a file and sends it, with `caption` under it, which can mention people as a text does. */
+  sendFile?(chatId: string, file: File, caption?: string, replyTo?: string, forwarded?: number, mentions?: Mention[]): Promise<Message>;
   /**
    * Deletes a message for us, or for everyone when it is ours. Returns the
    * placeholder left behind, or `null` when nothing is shown any more.
@@ -511,6 +705,8 @@ export interface ChatBackend {
   mediaUrl?(chatId: string, messageId: string, index?: number): Promise<string>;
   /** Downloads an attachment if needed and opens it in the system's app for its type. */
   openMedia?(chatId: string, messageId: string, index: number): Promise<void>;
+  /** Downloads an attachment if needed and saves a copy in `dir`, or the Downloads folder, returning its path there. */
+  saveMedia?(chatId: string, messageId: string, index: number, dir?: string): Promise<string>;
   /** Downloads the full-size picture of a message's link card if needed and returns where to load it from. */
   linkThumbnailUrl?(chatId: string, messageId: string): Promise<string>;
   /** Adds our reaction, or removes it when it is already that emoji. */
@@ -524,6 +720,12 @@ export interface ChatBackend {
   listStarred(): Promise<StarredMessage[]>;
   /** Messages with every word of `query` in them, ignoring case and accents, newest first; only `chatId`'s when given. */
   searchMessages(query: string, chatId?: string): Promise<StarredMessage[]>;
+  /**
+   * Whether all of a chat's history is on this computer; if not, it is
+   * fetched from the phone before other chats'. Absent where there is no
+   * more to fetch than what came in.
+   */
+  completeHistory?(chatId: string): Promise<boolean>;
   listContacts(): Promise<Contact[]>;
   /** Someone's contact info, from what this computer knows. */
   person?(id: string): Promise<Person>;
@@ -531,6 +733,8 @@ export interface ChatBackend {
   personDetails?(id: string): Promise<PersonDetails>;
   /** A group's info, from what this computer knows. */
   groupInfo?(id: string): Promise<GroupInfo>;
+  /** Who got and read a message of ours, and when; null for one that isn't ours. */
+  messageInfo?(chatId: string, messageId: string): Promise<MessageInfo | null>;
   /** A group's info fresh from the network: members, roles, description, full-size picture. */
   groupDetails?(id: string): Promise<GroupInfo>;
   /** Mutes a chat until `untilMs`, or for good without it, or unmutes it. */
@@ -539,6 +743,8 @@ export interface ChatBackend {
   setArchived?(chatId: string, archived: boolean): Promise<void>;
   /** Pins a chat to the top of the list, or unpins it. */
   setPinned?(chatId: string, pinned: boolean): Promise<void>;
+  /** Makes a group with these people in it; says its id and who could not be added. */
+  createGroup?(name: string, members: string[]): Promise<{ id: string; notAdded: string[] }>;
   /** Leaves a group; its chat stays, read-only. */
   leaveGroup?(id: string): Promise<void>;
   /** Renames a group or changes its description (empty removes it). */
@@ -547,6 +753,12 @@ export interface ChatBackend {
   changeMembers?(id: string, change: MemberChange, members: string[]): Promise<GroupInfo>;
   /** Blocks someone, or unblocks them. */
   setBlocked?(id: string, blocked: boolean): Promise<void>;
+  /** Answers a message request. */
+  respondRequest?(chatId: string, action: RequestAnswer): Promise<void>;
+  /** Sets the disappearing-message timer, in seconds (0 turns it off); returns the line saying so. */
+  setDisappearing?(chatId: string, secs: number): Promise<Message>;
+  /** A view-once message was looked at and closed: it goes, here and on the other devices. */
+  viewOnceViewed?(chatId: string, messageId: string): Promise<Message>;
   /** Deletes a chat and its messages. */
   deleteChat?(chatId: string): Promise<void>;
   /** Empties a chat of its messages, keeping it in the list; starred ones stay when `keepStarred`. */

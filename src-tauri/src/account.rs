@@ -6,6 +6,25 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
+/// Saves a decrypted copy of a downloaded file in `dir`, or the Downloads
+/// folder as WhatsApp and Signal do, and returns where it went.
+pub fn save_to_downloads(app: &tauri::AppHandle, src: &Path, dir: Option<&str>) -> Result<String, String> {
+    use tauri::Manager;
+    let dir = match dir {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => app
+            .path()
+            .download_dir()
+            .or_else(|_| app.path().home_dir())
+            .map_err(|e| format!("No Downloads folder: {e}"))?,
+    };
+    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    crate::vault::get()
+        .save_copy(src, &dir, &name)
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|e| format!("The file could not be saved: {e}"))
+}
+
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountState {
@@ -13,6 +32,8 @@ pub enum AccountState {
     Starting,
     Qr,
     QrExpired,
+    /// Signed in with the QR code; the account's two-step password is next.
+    Password,
     Connecting,
     Connected,
     LoggedOut,
@@ -36,6 +57,8 @@ pub struct AccountStatus {
     pub linked: bool,
     pub qr_svg: Option<String>,
     pub qr_timeout_secs: Option<u64>,
+    /// The hint the account set for its two-step password (Telegram).
+    pub password_hint: Option<String>,
     pub sync_progress: Option<u32>,
     /// Older history being fetched from the phone, chat by chat.
     pub backfill: Option<Backfill>,
@@ -53,6 +76,7 @@ impl AccountStatus {
             linked,
             qr_svg: None,
             qr_timeout_secs: None,
+            password_hint: None,
             sync_progress: None,
             backfill: None,
             error: None,
@@ -87,6 +111,36 @@ pub enum BackfillState {
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The app's identifier (tauri.conf.json), which also names the data folder
+/// and the storage key.
+pub const IDENTIFIER: &str = "app.wisething.omegazap";
+/// The identifier of builds up to 0.0.3.
+pub const OLD_IDENTIFIER: &str = "rocks.omegazap.desktop";
+
+/// Moves the data of builds up to 0.0.3, kept under the old identifier, to
+/// the folder of `dir`, once. A rename: nothing is copied.
+pub fn move_old_data(dir: &Path) {
+    let renamed = |old: &Path, new: &Path| {
+        // An empty folder made in the meantime does not stop the move.
+        if !old.is_dir() || (new.exists() && fs::remove_dir(new).is_err()) {
+            return;
+        }
+        match fs::rename(old, new) {
+            Ok(()) => log::info!("moved {} to {}", old.display(), new.display()),
+            Err(e) => log::warn!("could not move {} to {}: {e}", old.display(), new.display()),
+        }
+    };
+    if let Some(parent) = dir.parent() {
+        renamed(&parent.join(OLD_IDENTIFIER), dir);
+    }
+    // The webview's own data (the UI's settings) is kept apart on macOS.
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let webkit = Path::new(&home).join("Library").join("WebKit");
+        renamed(&webkit.join(OLD_IDENTIFIER), &webkit.join(IDENTIFIER));
+    }
 }
 
 pub fn secure_dir(dir: &Path) -> std::io::Result<()> {
@@ -143,6 +197,18 @@ pub struct OutgoingFile {
     /// Sent on from another chat: the forwarding score it goes out with.
     #[serde(default)]
     pub forwarded: u32,
+    /// A voice message recorded here, rather than an audio file.
+    #[serde(default)]
+    pub voice: bool,
+    /// The people the caption mentions, as "@<number>" there (WhatsApp).
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    /// The caption's "@all" mentions everyone in the group (WhatsApp).
+    #[serde(default)]
+    pub mention_all: bool,
+    /// A voice message's loudness over its length, 0–100.
+    #[serde(default)]
+    pub waveform: Vec<u8>,
 }
 
 /// The card sent with a text that has a link in it, as the UI made it.
@@ -208,4 +274,20 @@ pub fn outgoing_file(request: &tauri::ipc::Request<'_>) -> Result<(OutgoingFile,
         return Err(format!("The file is larger than {} MB.", MAX_SEND_BYTES / 1024 / 1024));
     }
     Ok((file, bytes.clone()))
+}
+
+/// Asks where to save files, starting in `start` when given. None when the
+/// choice is cancelled.
+#[tauri::command]
+pub async fn pick_folder(app: tauri::AppHandle, start: Option<String>) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut dialog = app.dialog().file().set_title("Save to folder");
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    let (done, picked) = tokio::sync::oneshot::channel();
+    dialog.pick_folder(move |folder| {
+        let _ = done.send(folder.and_then(|f| f.into_path().ok()).map(|p| p.to_string_lossy().into_owned()));
+    });
+    picked.await.ok().flatten()
 }

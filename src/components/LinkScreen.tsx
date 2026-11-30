@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { AccountInfo } from "../accounts/accounts";
+import { DEVICE_NAME_PREFIX, deviceName, useDeviceLabel } from "../accounts/deviceName";
 import type { AccountStatus } from "../accounts/useAccount";
 import { formatVoiceDuration } from "../lib/format";
 import { CloseIcon } from "./Icons";
@@ -8,6 +9,8 @@ interface LinkScreenProps {
   account: AccountInfo;
   status: AccountStatus;
   onRetry: () => void;
+  /** Answers a two-step password the network asks for after the QR code. */
+  onPassword: (password: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -37,7 +40,138 @@ function useCountdown(seconds: number | null, code: string | null) {
   return left;
 }
 
-export function LinkScreen({ account, status, onRetry, onClose }: LinkScreenProps) {
+/** The two-step password, asked for after the QR code was scanned. */
+function PasswordForm({ hint, onSubmit }: { hint: string | null; onSubmit: (password: string) => Promise<void> }) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!password || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onSubmit(password);
+    } catch (err) {
+      setError(String(err instanceof Error ? err.message : err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={submit} className="flex w-full flex-col gap-3 px-2">
+      <p className="text-[14px] leading-5 text-(--text-secondary)">
+        Your account has two-step verification. Enter your password to finish.
+      </p>
+      <input
+        type="password"
+        autoFocus
+        autoComplete="current-password"
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+        placeholder={hint ? `Hint: ${hint}` : "Password"}
+        aria-label="Two-step verification password"
+        aria-invalid={error !== null}
+        className="h-10 rounded-lg bg-(--search-bg) px-3 text-[15px] text-(--text-primary) outline-none placeholder:text-(--text-secondary) focus-visible:ring-2 focus-visible:ring-(--accent)"
+      />
+      {error ? <p className="text-[13px] text-(--danger)">{error}</p> : null}
+      <button
+        type="submit"
+        disabled={!password || busy}
+        className="h-10 rounded-full bg-(--accent) px-5 text-[14px] font-medium text-(--on-accent) hover:brightness-110 disabled:opacity-50"
+      >
+        {busy ? "Checking…" : "Continue"}
+      </button>
+    </form>
+  );
+}
+
+/** The name the phone will list this computer under, and a way to change it. */
+function DeviceNameRow({ editable, onRenamed }: { editable: boolean; onRenamed: () => void }) {
+  const [label, saveLabel] = useDeviceLabel();
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  if (label === null) return <div className="mt-8 h-9" />;
+
+  const save = async () => {
+    if (draft === null) return;
+    const next = draft.trim();
+    setDraft(null);
+    if (next === label) return;
+    try {
+      await saveLabel(next);
+      setError(null);
+      // The name goes out with the code, so a new code carries the new name.
+      onRenamed();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  if (draft !== null) {
+    return (
+      <form
+        className="mt-8 flex flex-wrap items-center gap-2 text-[14px]"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <label htmlFor="device-label" className="text-(--text-secondary)">
+          {DEVICE_NAME_PREFIX} -
+        </label>
+        <input
+          id="device-label"
+          autoFocus
+          value={draft}
+          maxLength={40}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setDraft(null);
+          }}
+          placeholder="Laptop, Work PC…"
+          aria-label="Name for this computer"
+          className="h-9 min-w-0 flex-1 rounded-lg bg-(--search-bg,var(--hover-bg)) px-3 text-(--text-primary) outline-none placeholder:text-(--text-secondary)"
+        />
+        <button
+          type="submit"
+          className="h-9 rounded-full bg-(--accent) px-4 font-medium text-(--on-accent) hover:brightness-110"
+        >
+          Save
+        </button>
+        <button
+          type="button"
+          onClick={() => setDraft(null)}
+          className="h-9 rounded-full px-3 text-(--text-secondary) hover:bg-(--hover-bg)"
+        >
+          Cancel
+        </button>
+      </form>
+    );
+  }
+
+  return (
+    <div className="mt-8 flex min-h-9 flex-wrap items-center gap-x-2 text-[14px] text-(--text-secondary)">
+      <span>
+        Your phone will list this computer as{" "}
+        <span className="font-medium text-(--text-primary)">{deviceName(label)}</span>
+      </span>
+      <button
+        type="button"
+        disabled={!editable}
+        onClick={() => setDraft(label)}
+        className="rounded-full px-2 py-1 font-medium text-(--accent) hover:bg-(--hover-bg) disabled:opacity-50 disabled:hover:bg-transparent"
+      >
+        Rename
+      </button>
+      {error && <span className="basis-full text-[13px] text-(--danger)">{error}</span>}
+    </div>
+  );
+}
+
+export function LinkScreen({ account, status, onRetry, onPassword, onClose }: LinkScreenProps) {
   const { state } = status;
   const showingQr = state === "qr" && status.qrSvg !== null;
   const secondsLeft = useCountdown(showingQr ? status.qrTimeoutSecs : null, status.qrSvg);
@@ -59,6 +193,8 @@ export function LinkScreen({ account, status, onRetry, onClose }: LinkScreenProp
         dangerouslySetInnerHTML={{ __html: status.qrSvg }}
       />
     );
+  } else if (state === "password") {
+    qrArea = <PasswordForm hint={status.passwordHint} onSubmit={onPassword} />;
   } else if (state === "qr_expired" || state === "error") {
     qrArea = (
       <div className="flex flex-col items-center gap-4 px-6 text-center">
@@ -112,7 +248,8 @@ export function LinkScreen({ account, status, onRetry, onClose }: LinkScreenProp
               </li>
             ))}
           </ol>
-          <p className="mt-8 text-[13px] leading-5 text-(--text-secondary)">
+          <DeviceNameRow editable={state !== "connecting" && state !== "unsupported"} onRenamed={onRetry} />
+          <p className="mt-6 text-[13px] leading-5 text-(--text-secondary)">
             {account.linkNote}
           </p>
         </div>

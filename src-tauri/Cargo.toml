@@ -18,14 +18,14 @@ tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# WhatsApp Web protocol. The crates.io 0.7.0 release enables `simd`, which needs
-# nightly Rust. A fork of upstream a214b14 (which builds on stable) that also
-# recovers app-state collections whose snapshot MAC never validates.
-whatsapp-rust = { git = "https://github.com/joaomdsferro/whatsapp-rust", rev = "b938aef12cfe1dfd406be9d01dd39cc8cc00dbc5", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native"] }
-tokio = { version = "1", features = ["time", "process", "io-util", "sync"] }
+# WhatsApp Web protocol, from upstream main: the crates.io 0.7.0 release
+# enables `simd`, which needs nightly Rust, and predates the gzip snapshot
+# recovery for app-state collections whose snapshot MAC never validates (#1698).
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "3e3abeb2e1e2b4ac720bf0236b7d14d88dea0641", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native"] }
+tokio = { version = "1", features = ["time", "process", "io-util", "sync", "signal"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 log = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 ureq = "3"
 notify-rust = "4.18"
 # Emoji images resized for notifications. Already built for Tauri's icons.
@@ -41,6 +41,29 @@ diesel = { version = "2.3", default-features = false, features = ["sqlite"] }
 # Stickers are WebP; libwebp built in (static), so nothing is needed on the system.
 webp-animation = { version = "0.10.0", default-features = false, features = ["static"] }
 libwebp-sys2 = { version = "0.2.0", features = ["static"] }
+# Animated stickers for Signal are APNG, in a palette so they fit its size.
+# The versions image already links.
+png = "0.18"
+# Sticker packs shared in a chat come as a zip. The version png already links.
+flate2 = "1"
+# A shared pack's stickers are uploaded a few at a time. Already built.
+futures = "0.3"
+color_quant = "1.1"
+# GIFs made in the editor are H.264 in an mp4, as WhatsApp sends them.
+# Cisco's OpenH264, built in from source, so nothing is needed on the system.
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
+# Voice messages: the microphone (ALSA on Linux, Core Audio on macOS) and
+# Opus, built in (static, with cmake), so nothing is needed on the system.
+# Telegram (MTProto), in pure Rust. The session is kept as JSON and sealed by
+# the vault, not in grammers' own SQLite (libsql), which would be a second
+# SQLite in the binary.
+grammers-client = { version = "=0.10.0", default-features = false, features = ["fs"] }
+grammers-session = { version = "=0.10.0", default-features = false, features = ["serde"] }
+# grammers-crypto 0.10 asks for 2.0.0-rc0; 2.0.0 changed its API and breaks it.
+glass_pumpkin = "=2.0.0-rc0"
+cpal = { version = "0.18", features = ["pulseaudio"] }
+opus = "0.4"
+tauri-plugin-dialog = "2"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Keeps the storage key in the desktop's keyring (KWallet, GNOME Keyring).
@@ -48,6 +71,16 @@ secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 # Closes a chat's previous notification before its next one. Already built
 # for notify-rust.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Keeps the storage key in the login Keychain.
+security-framework = "3"
+# Notifications through the system's notification center: clicks come back,
+# and each chat's notification replaces its previous one. Tauri's versions.
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
+block2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Ends the page's process when the window closes; WebKitGTK keeps it alive

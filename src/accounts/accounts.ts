@@ -1,4 +1,4 @@
-export type AccountId = "whatsapp" | "signal";
+export type AccountId = "whatsapp" | "business" | "signal" | "telegram";
 
 export interface AccountInfo {
   id: AccountId;
@@ -29,6 +29,22 @@ export const ACCOUNTS: Record<AccountId, AccountInfo> = {
       "Log out and remove this computer from your linked devices? Chats saved here are deleted.",
     emptyText: "Your chats will appear here once they sync.",
   },
+  business: {
+    id: "business",
+    label: "WhatsApp Business",
+    color: "var(--brand-business)",
+    linkSteps: [
+      "Open WhatsApp Business on your phone",
+      "Tap Menu (⋮) on Android or Settings on iPhone",
+      "Tap Linked devices, then Link a device",
+      "Point your phone at this screen to scan the QR code",
+    ],
+    linkNote:
+      "Omega Zap is an unofficial client for everyday chatting. Bulk messaging and automation are what get accounts banned, so don't use it for that.",
+    logoutConfirm:
+      "Log out and remove this computer from your linked devices? Chats saved here are deleted.",
+    emptyText: "Your chats will appear here once they sync.",
+  },
   signal: {
     id: "signal",
     label: "Signal",
@@ -43,13 +59,39 @@ export const ACCOUNTS: Record<AccountId, AccountInfo> = {
     linkNote:
       "Omega Zap is an unofficial client. Your phone only offers the message history while linking: without it, chats appear as new messages arrive.",
     logoutConfirm:
-      "Log out of Signal on this computer? Chats saved here are deleted. Signal only lets the phone remove a linked device, so also remove “Omega Zap” under Linked devices there.",
+      "Log out of Signal on this computer? Chats saved here are deleted. Signal only lets the phone remove a linked device, so also remove this computer under Linked devices there.",
     emptyText:
       "No chats yet. Older messages only come over when you choose Transfer message history while linking; new ones appear as they arrive.",
+  },
+  telegram: {
+    id: "telegram",
+    label: "Telegram",
+    color: "var(--brand-telegram)",
+    linkSteps: [
+      "Open Telegram on your phone",
+      "Go to Settings, then Devices",
+      "Tap Link Desktop Device",
+      "Point your phone at this screen to scan the QR code",
+    ],
+    linkNote:
+      "Omega Zap is an unofficial Telegram client. Your chats come from Telegram's servers, so older messages load as you scroll.",
+    logoutConfirm:
+      "Log out of Telegram on this computer? Telegram ends this session, and chats saved here are deleted.",
+    emptyText: "Your chats will appear here once they load.",
   },
 };
 
 export const ACCOUNT_IDS = Object.keys(ACCOUNTS) as AccountId[];
 
+/** Both WhatsApp apps speak the same protocol, so what one can do, the other can. */
+export function isWhatsApp(id: AccountId): boolean {
+  return id === "whatsapp" || id === "business";
+}
+
+/** Networks whose texts can hide words as a spoiler, written `||text||` here. */
+export function hasSpoilers(id: AccountId): boolean {
+  return id === "signal";
+}
+
 /** Networks planned next; listed in Settings so the roadmap is visible. */
-export const PLANNED_ACCOUNTS = ["WhatsApp Business", "Telegram"];
+export const PLANNED_ACCOUNTS: string[] = [];

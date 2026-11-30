@@ -5,7 +5,10 @@ import type { Message } from "../backend";
 /** How long after sending a message can still be deleted for everyone. */
 const DELETE_FOR_EVERYONE_MS: Record<AccountId, number> = {
   whatsapp: 60 * 60 * 60 * 1000,
+  business: 60 * 60 * 60 * 1000,
   signal: 24 * 60 * 60 * 1000,
+  // Telegram has no limit on deleting your own messages.
+  telegram: Number.POSITIVE_INFINITY,
 };
 
 interface DeleteDialogProps {
@@ -72,7 +75,7 @@ export function DeleteDialog({ messages, account, onDelete, onClose }: DeleteDia
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/40 p-4"
+      className="animate-fade-in fixed inset-0 z-40 flex items-center justify-center bg-black/40 p-4"
       onPointerDown={(event) => event.target === event.currentTarget && onClose()}
     >
       <div

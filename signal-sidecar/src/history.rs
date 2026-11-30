@@ -124,6 +124,9 @@ fn recipient(
             if id == me {
                 return Recipient::Me;
             }
+            if let (Some(aci), Some(pni)) = (uuid(&contact.aci), uuid(&contact.pni)) {
+                emit(Event::Alias { pni: pni.to_string(), aci: aci.to_string() });
+            }
             let key = contact.profileKey.as_deref().and_then(|k| <[u8; 32]>::try_from(k).ok());
             if let (Some(aci), Some(key)) = (uuid(&contact.aci), key) {
                 keys.push((aci, key));
@@ -144,7 +147,7 @@ fn recipient(
             if let Some(proto::group::group_attribute_blob::Content::Title(title)) =
                 &group.snapshot.title.content
             {
-                emit(Event::Group { id: id.clone(), name: title.clone() });
+                emit(Event::Group { id: id.clone(), name: title.clone(), members: Vec::new(), details: None });
             }
             Recipient::Group(id)
         }
@@ -285,6 +288,45 @@ async fn read(
             }
             Some(proto::frame::Item::Chat(chat)) => {
                 chats.insert(chat.id, chat.recipientId);
+                let target = match recipients.get(&chat.recipientId) {
+                    Some(Recipient::Contact(id)) => Some((id.clone(), false)),
+                    Some(Recipient::Group(id)) => Some((id.clone(), true)),
+                    _ => None,
+                };
+                if let (Some((id, is_group)), Some(ms)) = (target, chat.expirationTimerMs.filter(|ms| *ms > 0)) {
+                    // What the timer is now: newer than any message here.
+                    emit(Event::Timer {
+                        chat: id,
+                        is_group,
+                        sender: me.clone(),
+                        from_me: true,
+                        ts: crate::now_ms(),
+                        secs: (ms / 1000) as u32,
+                        note: false,
+                        history: true,
+                    });
+                }
+            }
+            Some(proto::frame::Item::ChatItem(item)) if timer_change(&item).is_some() => {
+                let (chat, is_group) = match chats.get(&item.chatId).and_then(|id| recipients.get(id)) {
+                    Some(Recipient::Contact(id)) => (id.clone(), false),
+                    Some(Recipient::Group(id)) => (id.clone(), true),
+                    _ => continue,
+                };
+                let (sender, from_me) = match recipients.get(&item.authorId) {
+                    Some(Recipient::Contact(id)) => (id.clone(), false),
+                    _ => (me.clone(), true),
+                };
+                emit(Event::Timer {
+                    chat,
+                    is_group,
+                    sender,
+                    from_me,
+                    ts: item.dateSent,
+                    secs: timer_change(&item).unwrap_or(0),
+                    note: true,
+                    history: true,
+                });
             }
             Some(proto::frame::Item::ChatItem(item)) => {
                 use proto::chat_item::DirectionalDetails;
@@ -317,9 +359,13 @@ async fn read(
                             _ => None,
                         },
                         ts: q.targetSentTimestamp,
-                        text: Some(q.text.body.clone())
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| "Message".into()),
+                        text: crate::quote_text(
+                            q.text.as_ref().map(|t| t.body.clone()).filter(|t| !t.trim().is_empty()),
+                            &q.attachments
+                                .iter()
+                                .map(|a| (a.contentType.as_deref().unwrap_or(""), a.fileName.clone()))
+                                .collect::<Vec<_>>(),
+                        ),
                     }),
                     _ => None,
                 };
@@ -370,6 +416,9 @@ async fn read(
                         .unwrap_or_default(),
                     history: true,
                     delivery,
+                    expires_in: item.expiresInMs.filter(|ms| *ms > 0).map(|ms| (ms / 1000) as u32),
+                    expire_start: item.expireStartDate.filter(|ms| *ms > 0),
+                    view_once: matches!(item.item, Some(proto::chat_item::Item::ViewOnceMessage(_))),
                 });
                 edit.into_iter().for_each(&mut *emit);
                 reactions.into_iter().for_each(&mut *emit);
@@ -378,6 +427,19 @@ async fn read(
         }
     }
     Ok(messages)
+}
+
+/// The new timer, in seconds, when the item is a change of a chat's
+/// disappearing-message timer.
+fn timer_change(item: &proto::ChatItem) -> Option<u32> {
+    use proto::chat_update_message::Update;
+    match &item.item {
+        Some(proto::chat_item::Item::UpdateMessage(update)) => match &update.update {
+            Some(Update::ExpirationTimerChange(change)) => Some((change.expiresInMs / 1000) as u32),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// How far an outgoing message got with whoever got it furthest, which is

@@ -1,10 +1,12 @@
-import { memo, useCallback, useEffect, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import type { Chat } from "../backend";
 import { formatListTime } from "../lib/format";
-import { ACCOUNTS } from "../accounts/accounts";
+import { ACCOUNTS, hasSpoilers } from "../accounts/accounts";
 import { AccountBadge } from "./AccountBadge";
 import { Avatar } from "./Avatar";
 import { FormattedLine } from "../lib/markup";
+import { useVirtualRows } from "../lib/useVirtualRows";
+import { useSettings } from "../settings/settings";
 import { ChevronDownIcon, MuteIcon, PinIcon, Ticks } from "./Icons";
 
 interface ChatListProps {
@@ -23,12 +25,17 @@ interface ChatListProps {
   onMenu?: (chat: Chat, x: number, y: number) => void;
 }
 
+/** Every row's height, in px (`h-18`). */
+const ROW_PX = 72;
+
 interface ChatRowProps {
   chat: Chat;
   selected: boolean;
   highlighted: boolean;
   fading: boolean;
   showAccount?: boolean;
+  /** A reaction newer than the last message shows in its place. */
+  showReactions: boolean;
   onSelect: (chat: Chat) => void;
   onPeek?: (chat: Chat) => void;
   onMenu?: (chat: Chat, x: number, y: number) => void;
@@ -41,11 +48,13 @@ const ChatRow = memo(function ChatRow({
   highlighted,
   fading,
   showAccount,
+  showReactions,
   onSelect,
   onPeek,
   onMenu,
 }: ChatRowProps) {
   const unread = chat.unread > 0 || !!chat.markedUnread;
+  const reaction = showReactions ? chat.reactionPreview : undefined;
   const row = useRef<HTMLLIElement>(null);
   useEffect(() => {
     if (highlighted) row.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -53,7 +62,7 @@ const ChatRow = memo(function ChatRow({
   return (
     <li
       ref={row}
-      className={["group/row relative", highlighted ? "chat-highlight" : "", highlighted && fading ? "chat-highlight-out" : ""].join(" ")}
+      className={["chat-row group/row relative", highlighted ? "chat-highlight" : "", highlighted && fading ? "chat-highlight-out" : ""].join(" ")}
     >
       <button
         type="button"
@@ -86,7 +95,9 @@ const ChatRow = memo(function ChatRow({
             src={chat.avatarUrl}
             size={49}
             group={chat.isGroup}
+            note={chat.isMe && chat.account === "signal"}
             online={showAccount ? undefined : chat.online}
+            timer={chat.disappearing ? (showAccount ? "left" : "right") : undefined}
           />
           {showAccount ? (
             <span className="absolute -right-0.5 -bottom-0.5 rounded-full border-2 border-(--panel-bg)">
@@ -121,6 +132,8 @@ const ChatRow = memo(function ChatRow({
                 </span>
                 <p className="min-w-0 flex-1 truncate text-[14px] leading-5 font-semibold text-(--accent)">{chat.typing}</p>
               </>
+            ) : reaction ? (
+              <p className="min-w-0 flex-1 truncate text-[14px] leading-5"><FormattedLine text={reaction} emojiSize={18} spoilers={hasSpoilers(chat.account)} /></p>
             ) : (
               <>
                 {chat.lastFromMe ? (
@@ -128,7 +141,7 @@ const ChatRow = memo(function ChatRow({
                     <Ticks status={chat.lastStatus} account={chat.account} />
                   </span>
                 ) : null}
-                <p className="min-w-0 flex-1 truncate text-[14px] leading-5"><FormattedLine text={chat.lastMessage ?? ""} emojiSize={18} /></p>
+                <p className="min-w-0 flex-1 truncate text-[14px] leading-5"><FormattedLine text={chat.lastMessage ?? ""} emojiSize={18} spoilers={hasSpoilers(chat.account)} /></p>
               </>
             )}
             {chat.muted ? <MuteIcon size={16} aria-label="Muted" /> : null}
@@ -181,6 +194,18 @@ export function ChatList({
   showAccount,
   onMenu,
 }: ChatListProps) {
+  const { settings } = useSettings();
+  // Only the rows in or near view exist, so thousands of chats cost what a
+  // screenful does and switching accounts or filters stays instant.
+  const list = useRef<HTMLUListElement>(null);
+  const tops = useMemo(() => Array.from({ length: chats.length + 1 }, (_, i) => i * ROW_PX), [chats.length]);
+  const { start, end, reveal } = useVirtualRows(list, tops);
+  const rows = chats.slice(start, end);
+  // A chat pointed out far down the list is scrolled to, so its row exists to glow.
+  const highlightedIndex = highlighted ? chats.findIndex((c) => `${c.account}:${c.id}` === highlighted) : -1;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => reveal(highlightedIndex), [highlightedIndex]);
+
   // The rows get handlers that never change, so a new handler from above
   // does not redraw every row.
   const handlers = useRef({ onSelect, onPeek, onMenu });
@@ -189,8 +214,14 @@ export function ChatList({
   const peek = useCallback((chat: Chat) => handlers.current.onPeek?.(chat), []);
   const menu = useCallback((chat: Chat, x: number, y: number) => handlers.current.onMenu?.(chat, x, y), []);
   return (
-    <ul className="flex flex-col" role="listbox" aria-label="Chats">
-      {chats.map((chat) => (
+    <ul
+      ref={list}
+      className="flex flex-col"
+      role="listbox"
+      aria-label="Chats"
+      style={{ paddingTop: start * ROW_PX, paddingBottom: (chats.length - end) * ROW_PX }}
+    >
+      {rows.map((chat) => (
         <ChatRow
           key={`${chat.account}:${chat.id}`}
           chat={chat}
@@ -198,6 +229,7 @@ export function ChatList({
           highlighted={highlighted === `${chat.account}:${chat.id}`}
           fading={highlighted === `${chat.account}:${chat.id}` && Boolean(highlightFading)}
           showAccount={showAccount}
+          showReactions={settings.reactionsInList}
           onSelect={select}
           onPeek={onPeek ? peek : undefined}
           onMenu={onMenu ? menu : undefined}

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ACCOUNTS, ACCOUNT_IDS, type AccountId } from "./accounts/accounts";
-import { formatLastSeen } from "./lib/format";
+import { ACCOUNTS, ACCOUNT_IDS, isWhatsApp, type AccountId } from "./accounts/accounts";
+import { formatLastSeen, timerLabel } from "./lib/format";
 import { useAccount, type Account } from "./accounts/useAccount";
 import {
   MockBackend,
+  libraryShelf,
   TauriBackend,
   type Chat,
   type ChatBackend,
@@ -12,10 +13,13 @@ import {
   type GroupInfo,
   type GroupMember,
   type MemberChange,
+  type Mention,
+  type DeliveryStatus,
   type Message,
-  type OutgoingLink,
+  type LinkPreview,
   type OutgoingMedia,
   type PrivacyCategory,
+  type RequestAnswer,
   type StarredMessage,
 } from "./backend";
 import { ChatView } from "./components/ChatView";
@@ -27,8 +31,12 @@ import { LinkScreen } from "./components/LinkScreen";
 import { ListEditor, chatKey } from "./components/ListEditor";
 import { NavRail, type RailAccount, type SidebarView } from "./components/NavRail";
 import { NewChatPanel } from "./components/NewChatPanel";
+import { NewGroupPanel } from "./components/NewGroupPanel";
 import { ResizeHandle } from "./components/ResizeHandle";
+import { isTauri } from "./lib/platform";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { StickerEditor } from "./components/StickerEditor";
+import { StickerManager } from "./components/StickerManager";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { chatNumber, shortcutFor } from "./lib/shortcuts";
 import { Sidebar } from "./components/Sidebar";
@@ -50,8 +58,10 @@ import {
   SIDEBAR_MIN,
   SettingsProvider,
   useSettings,
+  useSidebarWidth,
 } from "./settings/settings";
 import { useZoom } from "./settings/useZoom";
+import { outgoingLink } from "./lib/outgoing";
 
 const RAIL_WIDTH = 64;
 /** How long a chat stays pointed out after its notification was clicked. */
@@ -59,12 +69,57 @@ const HIGHLIGHT_MS = 10_000;
 /** Matches the transition on `.chat-highlight::after`. */
 const HIGHLIGHT_FADE_MS = 600;
 
+const DELIVERY_RANK: Record<DeliveryStatus, number> = { sent: 0, delivered: 1, read: 2 };
+
+/**
+ * Puts `message` in the list, in place of the one with its id. Its ticks
+ * never go back: a send's reply can land after the receipt that already
+ * marked it read, and must not show it as only sent again.
+ */
 function upsert(messages: Message[], message: Message): Message[] {
   const index = messages.findIndex((m) => m.id === message.id);
   if (index === -1) return [...messages, message];
   const next = [...messages];
-  next[index] = message;
+  const shown = messages[index].status;
+  const behind = shown && message.status && DELIVERY_RANK[message.status] < DELIVERY_RANK[shown];
+  next[index] = behind ? { ...message, status: shown } : message;
   return next;
+}
+
+/**
+ * The chat's messages with ours still in the outbox placed by when they
+ * were written. One the network already echoed back (same text, written
+ * since) is left out, so it never shows twice while its send returns.
+ */
+function withOutbox(messages: Message[], outbox: Message[] | undefined): Message[] {
+  if (!outbox?.length) return messages;
+  const echoed = new Set<string>();
+  const waiting = outbox.filter((local) => {
+    const at = Date.parse(local.sentAt) - 2_000;
+    const real = messages.find((m) => m.fromMe && !m.outbox && !echoed.has(m.id) && m.text === local.text && Date.parse(m.sentAt) >= at);
+    if (real && local.outbox === "sending") {
+      echoed.add(real.id);
+      return false;
+    }
+    return true;
+  });
+  const out = [...messages];
+  for (const local of waiting) {
+    let at = out.length;
+    while (at > 0 && Date.parse(out[at - 1].sentAt) > Date.parse(local.sentAt)) at--;
+    out.splice(at, 0, local);
+  }
+  return out;
+}
+
+/** What a message in the outbox needs to be sent again. */
+interface OutboxJob {
+  backend: ChatBackend;
+  chatId: string;
+  text: string;
+  replyTo?: string;
+  link?: LinkPreview;
+  mentions?: Mention[];
 }
 
 /** Logs, while developing, how long opening a chat took until its messages were on screen. */
@@ -85,6 +140,32 @@ function useWindowWidth() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
   return width;
+}
+
+/**
+ * The chat list's column and the edge that resizes it. They read the width
+ * themselves, so a resize re-renders only them: what is inside is the same
+ * element App last made, which React leaves as it is.
+ */
+function SidebarColumn({ max, label, children }: { max: number; label: string; children: ReactNode }) {
+  const { width: stored, setWidth } = useSidebarWidth();
+  const column = useRef<HTMLElement>(null);
+  const width = Math.min(stored, max);
+  return (
+    <>
+      <aside ref={column} className="h-full shrink-0 overflow-hidden contain-strict" style={{ width }} aria-label={label}>
+        {children}
+      </aside>
+      <ResizeHandle
+        target={column}
+        width={width}
+        min={SIDEBAR_MIN}
+        max={max}
+        onResize={setWidth}
+        onReset={() => setWidth(SIDEBAR_DEFAULT)}
+      />
+    </>
+  );
 }
 
 function Banner({ tone = "info", children }: { tone?: "info" | "warn"; children: ReactNode }) {
@@ -176,6 +257,12 @@ function accountBanner(account: Account, onLink: () => void, onReconnect: () => 
 }
 
 /** Pinned chats first, then the most recent: the order each account already uses. */
+/** Who is typing in a chat: as the list words it, and their name in a group. */
+interface Typing {
+  label: string;
+  who?: string;
+}
+
 /** Someone typing is forgotten after this long without hearing from them. */
 const TYPING_FORGET_MS = 25_000;
 
@@ -185,34 +272,52 @@ function byRecency(a: Chat, b: Chat) {
 }
 
 function Shell() {
-  const { settings, setSidebarWidth, setActiveAccount } = useSettings();
+  const { settings, setActiveAccount } = useSettings();
   const zoomAnnounce = useZoom();
   const whatsapp = useAccount("whatsapp");
+  const business = useAccount("business");
   const signal = useAccount("signal");
-  const accounts: Record<AccountId, Account> = useMemo(() => ({ whatsapp, signal }), [whatsapp, signal]);
+  const telegram = useAccount("telegram");
+  const accounts: Record<AccountId, Account> = useMemo(
+    () => ({ whatsapp, business, signal, telegram }),
+    [whatsapp, business, signal, telegram],
+  );
 
   const demo = useMemo(() => new MockBackend(), []);
+  // The app's sticker library, for its own screen; only the app has one.
+  const stickerLibrary = useMemo(() => (isTauri ? libraryShelf() : undefined), []);
+  /** The sticker editor, open on a pack (null for a new one) and maybe a picture. */
+  const [makingSticker, setMakingSticker] = useState<{ pack: string | null; picture?: Blob; gif?: boolean } | null>(null);
   const real = useMemo(
-    () => ({ whatsapp: new TauriBackend("whatsapp"), signal: new TauriBackend("signal") }),
+    () => ({
+      whatsapp: new TauriBackend("whatsapp"),
+      business: new TauriBackend("business"),
+      signal: new TauriBackend("signal"),
+      telegram: new TauriBackend("telegram"),
+    }),
     [],
   );
   const waLinked = whatsapp.status.linked;
+  const businessLinked = business.status.linked;
   const signalLinked = signal.status.linked;
-  const anyLinked = waLinked || signalLinked;
+  const telegramLinked = telegram.status.linked;
+  const anyLinked = waLinked || businessLinked || signalLinked || telegramLinked;
   // Every list worth loading: the linked accounts, and the demo chats that
   // stand in for WhatsApp until it is linked.
   const sources = useMemo(() => {
     const list: ChatBackend[] = [waLinked ? real.whatsapp : demo];
+    if (businessLinked) list.push(real.business);
     if (signalLinked) list.push(real.signal);
+    if (telegramLinked) list.push(real.telegram);
     return list;
-  }, [demo, real, waLinked, signalLinked]);
+  }, [demo, real, waLinked, businessLinked, signalLinked, telegramLinked]);
 
   const unified = settings.unifiedInbox;
   const active = settings.activeAccount;
 
   const [view, setView] = useState<SidebarView>("chats");
   /** What the chat list side shows while on the chats view. */
-  const [panel, setPanel] = useState<"chats" | "new-chat" | "starred">("chats");
+  const [panel, setPanel] = useState<"chats" | "new-chat" | "new-group" | "starred">("chats");
   const [listsBy, setListsBy] = useState<Map<ChatBackend, CustomList[]>>(new Map());
   /** A chat opened from the contacts that has no messages yet, so isn't listed. */
   const [draft, setDraft] = useState<Chat | null>(null);
@@ -225,6 +330,14 @@ function Shell() {
   const [chatsBy, setChatsBy] = useState<Map<ChatBackend, Chat[]>>(new Map());
   const [selected, setSelected] = useState<{ account: AccountId; id: string } | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  /**
+   * Our texts on their way, by `account:id`: they show at once, with a
+   * clock, and are sent one after another in the order they were written.
+   */
+  const [outbox, setOutbox] = useState<Map<string, Message[]>>(new Map());
+  const outboxJobs = useRef(new Map<string, OutboxJob>());
+  /** Each chat's sends, chained so they leave in order. */
+  const sendQueues = useRef(new Map<string, Promise<unknown>>());
   /** Counts older messages arriving from the phone for the open chat. */
   const [historyTick, setHistoryTick] = useState(0);
   const [pinsTick, setPinsTick] = useState(0);
@@ -235,7 +348,7 @@ function Shell() {
   const messagesOf = useRef<string | null>(null);
   const [forwarding, setForwarding] = useState<Message[] | null>(null);
   /** Who is typing where, by `account:id`, as the list words it. */
-  const [typing, setTyping] = useState<Map<string, string>>(new Map());
+  const [typing, setTyping] = useState<Map<string, Typing>>(new Map());
   const typingTimers = useRef(new Map<string, number>());
   /** Who is online, or when they last were, by `account:id`. */
   const [presence, setPresence] = useState<Map<string, { online: boolean; lastSeen?: string }>>(new Map());
@@ -282,11 +395,9 @@ function Shell() {
   /** A chat pointed out in the list, as `account:id`, and whether it is fading out. */
   const [highlight, setHighlight] = useState<string | null>(null);
   const [highlightFading, setHighlightFading] = useState(false);
-  const sidebarRef = useRef<HTMLElement>(null);
 
   const windowWidth = useWindowWidth();
   const maxSidebar = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, windowWidth - RAIL_WIDTH - CHAT_MIN));
-  const sidebarWidth = Math.min(settings.sidebarWidth, maxSidebar);
 
   // Chat ids mean nothing once the lists behind them change, unless the
   // change was made to open one.
@@ -320,7 +431,7 @@ function Shell() {
         } else if (event.type === "typing") {
           const key = `${backend.account}:${event.chatId}`;
           const label = event.recording ? "recording audio…" : "typing…";
-          showTyping(key, event.active ? (event.who ? `${event.who} is ${label}` : label) : null);
+          showTyping(key, event.active ? { label: event.who ? `${event.who} is ${label}` : label, who: event.who } : null);
         } else if (event.type === "presence") {
           const key = `${backend.account}:${event.chatId}`;
           setPresence((prev) => new Map(prev).set(key, { online: event.online, lastSeen: event.lastSeen ?? prev.get(key)?.lastSeen }));
@@ -377,14 +488,14 @@ function Shell() {
   );
 
   /** Shows someone typing in a chat, or stops; it stops by itself if no word follows, as WhatsApp does. */
-  const showTyping = useCallback((key: string, label: string | null) => {
+  const showTyping = useCallback((key: string, typed: Typing | null) => {
     window.clearTimeout(typingTimers.current.get(key));
     typingTimers.current.delete(key);
-    if (label) typingTimers.current.set(key, window.setTimeout(() => showTyping(key, null), TYPING_FORGET_MS));
+    if (typed) typingTimers.current.set(key, window.setTimeout(() => showTyping(key, null), TYPING_FORGET_MS));
     setTyping((prev) => {
-      if ((prev.get(key) ?? null) === label) return prev;
+      if ((prev.get(key)?.label ?? null) === (typed?.label ?? null)) return prev;
       const next = new Map(prev);
-      if (label) next.set(key, label);
+      if (typed) next.set(key, typed);
       else next.delete(key);
       return next;
     });
@@ -490,7 +601,8 @@ function Shell() {
       setView("chats");
       setSelected(null);
       if (!unified) setActiveAccount(account);
-      accounts[account].startLinking().catch((e) => setError(String(e)));
+      // The link screen shows why it failed; a toast would say it twice.
+      accounts[account].startLinking().catch(console.error);
     },
     [accounts, unified, setActiveAccount],
   );
@@ -586,6 +698,12 @@ function Shell() {
 
   const clearFocus = useCallback(() => setFocusMessage(null), []);
 
+  // Ours still on their way show in the open chat with the rest.
+  const shownMessages = useMemo(
+    () => withOutbox(messages, selectedKey ? outbox.get(selectedKey) : undefined),
+    [messages, outbox, selectedKey],
+  );
+
   // The chat's history past what was loaded with it, a page at a time.
   const loadOlder = useCallback(
     async (before: string) => {
@@ -604,40 +722,118 @@ function Shell() {
     [selectedBackend, selectedId],
   );
 
-  async function handleSend(text: string, files: File[], replyTo?: string, onFileSent?: () => void, link?: OutgoingLink) {
+  /** Runs `job` after everything sent to `key` before it, whether that went or not. */
+  function inOrder<T>(key: string, job: () => Promise<T>): Promise<T> {
+    const next = (sendQueues.current.get(key) ?? Promise.resolve()).then(job, job);
+    sendQueues.current.set(key, next.catch(() => undefined));
+    return next;
+  }
+
+  function setOutboxOf(key: string, change: (list: Message[]) => Message[]) {
+    setOutbox((prev) => {
+      const list = change(prev.get(key) ?? []);
+      const next = new Map(prev);
+      if (list.length) next.set(key, list);
+      else next.delete(key);
+      return next;
+    });
+  }
+
+  /** Sends a text from the outbox, after whatever was written to its chat before it. */
+  function sendFromOutbox(localId: string) {
+    const job = outboxJobs.current.get(localId);
+    if (!job) return;
+    const key = `${job.backend.account}:${job.chatId}`;
+    setOutboxOf(key, (list) => list.map((m) => (m.id === localId ? { ...m, outbox: "sending" } : m)));
+    void inOrder(key, async () => {
+      if (!outboxJobs.current.has(localId)) return;
+      try {
+        const card = job.link ? await outgoingLink(job.link).catch(() => undefined) : undefined;
+        const message = await job.backend.sendText(job.chatId, job.text, job.replyTo, card, undefined, job.mentions);
+        outboxJobs.current.delete(localId);
+        if (messagesOf.current === key) setMessages((prev) => upsert(prev, message));
+        setOutboxOf(key, (list) => list.filter((m) => m.id !== localId));
+      } catch (e) {
+        // It stays, marked, to be sent again or let go: what was written is never lost.
+        setOutboxOf(key, (list) => list.map((m) => (m.id === localId ? { ...m, outbox: "failed" } : m)));
+        setError(String(e));
+      }
+    });
+  }
+
+  /** Lets go of a text that could not be sent. */
+  function discardFromOutbox(message: Message) {
+    const job = outboxJobs.current.get(message.id);
+    if (!job) return;
+    outboxJobs.current.delete(message.id);
+    setOutboxOf(`${job.backend.account}:${job.chatId}`, (list) => list.filter((m) => m.id !== message.id));
+  }
+
+  async function handleSend(text: string, files: File[], replyTo?: string, onFileSent?: () => void, link?: LinkPreview, mentions?: Mention[]) {
     const backend = selectedBackend;
     const chatId = selectedId;
     if (!backend || !chatId) return;
-    try {
-      if (!files.length || !backend.sendFile) {
-        const message = await backend.sendText(chatId, text, replyTo, link);
-        setMessages((prev) => upsert(prev, message));
-        return;
-      }
-      // The text goes under the first file, like a caption on the phone; the
-      // reply quotes from that one too. WhatsApp's audio has no caption, so
-      // there it is sent as a message of its own.
-      const captionless = backend.account === "whatsapp" && files[0].type.startsWith("audio/");
-      for (const [index, file] of files.entries()) {
-        const first = index === 0;
-        const message = await backend.sendFile(
-          chatId,
-          file,
-          first && !captionless ? text || undefined : undefined,
-          first ? replyTo : undefined,
-        );
-        setMessages((prev) => upsert(prev, message));
-        onFileSent?.();
-      }
-      if (captionless && text) {
-        const message = await backend.sendText(chatId, text);
-        setMessages((prev) => upsert(prev, message));
-      }
-    } catch (e) {
-      setError(String(e));
-      throw e;
+    const key = `${backend.account}:${chatId}`;
+    if (!files.length || !backend.sendFile) {
+      // A text shows at once and the box is free for the next one; it goes
+      // in its turn.
+      const quoted = replyTo ? messages.find((m) => m.id === replyTo) : undefined;
+      const local: Message = {
+        id: `outbox-${crypto.randomUUID()}`,
+        chatId,
+        kind: "text",
+        sentAt: new Date().toISOString(),
+        fromMe: true,
+        text,
+        mentions,
+        linkPreview: link,
+        replyTo: quoted
+          ? {
+              author: quoted.fromMe ? "You" : (quoted.author ?? ""),
+              fromMe: quoted.fromMe,
+              id: quoted.id,
+              text: quoted.text ?? quoted.mediaLabel ?? quoted.imageLabel ?? "Message",
+            }
+          : undefined,
+        outbox: "sending",
+      };
+      outboxJobs.current.set(local.id, { backend, chatId, text, replyTo, link, mentions });
+      setOutboxOf(key, (list) => [...list, local]);
+      sendFromOutbox(local.id);
+      return;
     }
+    // Files keep their place in the chat's order too.
+    await inOrder(key, async () => {
+      try {
+        // The text goes under the first file, like a caption on the phone; the
+        // reply quotes from that one too. WhatsApp's audio has no caption, so
+        // there it is sent as a message of its own.
+        const captionless = isWhatsApp(backend.account) && files[0].type.startsWith("audio/");
+        for (const [index, file] of files.entries()) {
+          const first = index === 0;
+          const message = await backend.sendFile!(
+            chatId,
+            file,
+            first && !captionless ? text || undefined : undefined,
+            first ? replyTo : undefined,
+            undefined,
+            mentions,
+          );
+          if (messagesOf.current === key) setMessages((prev) => upsert(prev, message));
+          onFileSent?.();
+        }
+        if (captionless && text) {
+          const message = await backend.sendText(chatId, text, undefined, undefined, undefined, mentions);
+          if (messagesOf.current === key) setMessages((prev) => upsert(prev, message));
+        }
+      } catch (e) {
+        setError(String(e));
+        throw e;
+      }
+    });
   }
+
+  const microphones = useMemo(() => real.whatsapp.voice?.microphones.bind(real.whatsapp.voice), [real]);
 
   const sendMedia = useMemo(() => {
     const backend = selectedBackend;
@@ -660,12 +856,23 @@ function Shell() {
     return open ? (message: Message, index: number) => open(message.chatId, message.id, index) : undefined;
   }, [selectedBackend]);
 
+  const saveMedia = useMemo(() => {
+    const save = selectedBackend?.saveMedia;
+    return save ? (message: Message, index: number, dir?: string) => save(message.chatId, message.id, index, dir) : undefined;
+  }, [selectedBackend]);
+
+  const loadMessageInfo = useMemo(() => {
+    const load = selectedBackend?.messageInfo?.bind(selectedBackend);
+    return load ? (message: Message) => load(message.chatId, message.id) : undefined;
+  }, [selectedBackend]);
+
   const loadLinkThumbnail = useMemo(() => {
     const load = selectedBackend?.linkThumbnailUrl;
     return load ? (message: Message) => load(message.chatId, message.id) : undefined;
   }, [selectedBackend]);
 
   const loadGroup = useMemo(() => selectedBackend?.groupInfo?.bind(selectedBackend), [selectedBackend]);
+  const completeHistory = useMemo(() => selectedBackend?.completeHistory?.bind(selectedBackend), [selectedBackend]);
   const loadGroupDetails = useMemo(() => selectedBackend?.groupDetails?.bind(selectedBackend), [selectedBackend]);
   const loadContacts = useMemo(() => selectedBackend?.listContacts.bind(selectedBackend), [selectedBackend]);
   const loadPinned = useMemo(() => selectedBackend?.pinnedMessages?.bind(selectedBackend), [selectedBackend]);
@@ -732,19 +939,38 @@ function Shell() {
     () => sources.filter((backend) => (unified ? !backend.demo || !anyLinked : backend.account === active)),
     [sources, unified, anyLinked, active],
   );
-  const chats = shown.flatMap((backend) => {
-    const list = chatsBy.get(backend) ?? [];
-    if (!typing.size && !presence.size) return list;
-    // Only the chats with something to add are new objects, so the other rows stay as drawn.
-    return list.map((chat) => {
-      const key = `${backend.account}:${chat.id}`;
-      const typed = typing.get(key);
-      const seen = presence.get(key);
-      if (!typed && !seen) return chat;
-      return { ...chat, typing: typed, online: seen?.online, lastSeen: seen?.lastSeen };
+  // The same array until a list changes, so the sidebar's filters don't run
+  // again over thousands of chats with every message or keystroke.
+  // Our name on each account, as one string so the list is redone only when one changes.
+  const ownNames = ACCOUNT_IDS.map((id) => accounts[id].status.me?.name ?? "").join("\n");
+  const chats = useMemo(() => {
+    const names = ownNames.split("\n");
+    const all = shown.flatMap((backend) => {
+      const list = chatsBy.get(backend) ?? [];
+      const ownName = names[ACCOUNT_IDS.indexOf(backend.account)];
+      const notes = backend.account === "signal";
+      if (!typing.size && !presence.size && !ownName && !notes) return list;
+      // Only the chats with something to add are new objects, so the other rows stay as drawn.
+      return list.map((chat) => {
+        const key = `${backend.account}:${chat.id}`;
+        const typed = typing.get(key);
+        const seen = presence.get(key);
+        // Our own chat is named after us, as the phone does: "João (You)";
+        // Signal calls it Note to Self.
+        const named = !chat.isMe
+          ? chat
+          : notes
+            ? { ...chat, name: "Note to Self" }
+            : ownName
+              ? { ...chat, name: `${ownName} (You)`, initials: initialsFor(ownName) }
+              : chat;
+        if (!typed && !seen) return named;
+        return { ...named, typing: typed?.label, typingWho: typed?.who, online: seen?.online, lastSeen: seen?.lastSeen };
+      });
     });
-  });
-  if (shown.length > 1) chats.sort(byRecency);
+    if (shown.length > 1) all.sort(byRecency);
+    return all;
+  }, [shown, chatsBy, typing, presence, ownNames]);
   const showAccount = unified && anyLinked;
 
   const searchMessages = useCallback(
@@ -833,7 +1059,7 @@ function Shell() {
 
   /** Where a chat's messages go when it is cleared or deleted, as the dialog says it. */
   function reachOf(account: AccountId) {
-    return account === "whatsapp" ? "this computer and your phone" : "this computer only; your phone keeps them";
+    return isWhatsApp(account) ? "this computer and your phone" : "this computer only; your phone keeps them";
   }
 
   /** Asks before something that can't be taken back. Settles once it is done, failing when cancelled. */
@@ -865,6 +1091,35 @@ function Shell() {
         patchChat(backend, person.id, { blocked });
       },
     });
+  }
+
+  /** Answers a message request; blocking and deleting ask first. */
+  function respondRequest(chat: Chat, action: RequestAnswer) {
+    const backend = backendFor(chat.account);
+    if (!backend?.respondRequest) return;
+    const run = async () => {
+      await backend.respondRequest!(chat.id, action);
+      if (action === "delete") {
+        setChatsBy((prev) => {
+          const list = prev.get(backend);
+          return list ? new Map(prev).set(backend, list.filter((c) => c.id !== chat.id)) : prev;
+        });
+        if (selectedRef.current?.account === chat.account && selectedRef.current.id === chat.id) setSelected(null);
+      } else {
+        patchChat(backend, chat.id, { request: undefined, blocked: action === "block" || chat.blocked });
+      }
+    };
+    if (action === "accept") return void run().catch((e) => setError(String(e)));
+    void ask({
+      title: action === "block" ? `Block ${chat.name}?` : "Delete this chat?",
+      body:
+        action === "block"
+          ? "They will no longer be able to call you or send you messages. They won't be told."
+          : "The chat and its messages are deleted. They won't be told.",
+      confirmLabel: action === "block" ? "Block" : "Delete",
+      danger: true,
+      onConfirm: run,
+    }).catch(() => {});
   }
 
   function askClearChat(chat: Pick<Chat, "account" | "id">) {
@@ -984,7 +1239,7 @@ function Shell() {
   // Contacts and starred messages load each time their panel opens, and
   // starred ones again when anything changes.
   useEffect(() => {
-    if (panel !== "new-chat") return;
+    if (panel !== "new-chat" && panel !== "new-group") return;
     let alive = true;
     setContacts(null);
     Promise.all(shown.map((backend) => backend.listContacts()))
@@ -1053,6 +1308,20 @@ function Shell() {
         return saved ?? { id, account: numberBackend.account, name, initials: initialsFor(name), avatarHue: hueFor(id) };
       }
     : undefined;
+  // Groups are made on the first account shown that can make one: WhatsApp.
+  const groupBackend = shown.find((b) => b.createGroup);
+  async function createGroup(name: string, members: Contact[]) {
+    const made = await groupBackend!.createGroup!(name, members.map((m) => m.id));
+    setPanel("chats");
+    const account = groupBackend!.account;
+    if (!chats.some((c) => c.account === account && c.id === made.id)) {
+      setDraft({ id: made.id, account, name, initials: initialsFor(name), avatarHue: hueFor(made.id), lastMessage: "", lastAt: new Date().toISOString(), unread: 0, isGroup: true });
+    }
+    openChat(account, made.id);
+    if (made.notAdded.length) {
+      setError(`${made.notAdded.join(", ")} could not be added: their privacy settings only let them join by an invite link.`);
+    }
+  }
   /** Opens a chat with a number from a contact card, named as the card names it unless it is saved. */
   async function messageNumber(waId: string, name: string) {
     try {
@@ -1146,18 +1415,20 @@ function Shell() {
   }
 
   function subtitleFor(chat: Chat) {
-    const phone = chat.id.match(/^(\d+)@s\.whatsapp\.net$/)?.[1];
+    const phone = chat.id.match(/^([1-9]\d*)@s\.whatsapp\.net$/)?.[1];
     const detail = chat.typing
       ? chat.typing
-      : chat.isGroup
-        ? "Group"
-        : chat.online
-          ? "online"
-          : chat.lastSeen
-            ? formatLastSeen(chat.lastSeen)
-            : phone
-              ? `+${phone}`
-              : "";
+      : chat.disappearing
+        ? `Messages disappear after ${timerLabel(chat.disappearing)}`
+        : chat.isGroup
+          ? "Group"
+          : chat.online
+            ? "online"
+            : chat.lastSeen
+              ? formatLastSeen(chat.lastSeen)
+              : phone
+                ? `+${phone}`
+                : "";
     return [showAccount ? ACCOUNTS[chat.account].label : "", detail].filter(Boolean).join(" · ");
   }
 
@@ -1268,7 +1539,8 @@ function Shell() {
       <LinkScreen
         account={ACCOUNTS[linking]}
         status={accounts[linking].status}
-        onRetry={() => reconnect(linking)}
+        onRetry={() => void accounts[linking].reconnect().catch(console.error)}
+        onPassword={accounts[linking].submitPassword}
         onClose={closeLinking}
       />
     );
@@ -1276,18 +1548,23 @@ function Shell() {
     main = (
       <ChatView
         chat={selectedChat}
-        messages={messages}
+        messages={shownMessages}
         subtitle={subtitleFor(selectedChat)}
         showAccount={showAccount}
         canSend={canSend}
         cannotSendReason={`Waiting for ${ACCOUNTS[selectedChat.account].label} to connect…`}
         onSend={handleSend}
+        onRetry={(message) => sendFromOutbox(message.id)}
+        onDiscard={discardFromOutbox}
         canAttach={Boolean(selectedBackend?.sendFile)}
         onSendMedia={sendMedia}
         stickers={selectedBackend?.stickers}
+        voice={selectedBackend?.voice}
         onError={setError}
         loadMedia={loadMedia}
         openMedia={openMedia}
+        saveMedia={saveMedia}
+        loadMessageInfo={loadMessageInfo}
         loadLinkThumbnail={loadLinkThumbnail}
         onReact={canSend ? react : undefined}
         // Signal's stars stay on this computer; WhatsApp's go to the phone.
@@ -1298,6 +1575,7 @@ function Shell() {
         focusMessageId={focusMessage}
         onLoadOlder={selectedBackend?.olderMessages ? loadOlder : undefined}
         historyTick={historyTick}
+        completeHistory={completeHistory}
         searchMessages={searchMessages}
         onEdit={canSend ? editMessage : undefined}
         onVote={canSend ? votePoll : undefined}
@@ -1320,6 +1598,24 @@ function Shell() {
             ?.setTyping?.(key.slice(at + 1), state)
             .catch(() => {});
         }}
+        onRespondRequest={selectedBackend?.respondRequest ? (action) => respondRequest(selectedChat, action) : undefined}
+        onViewOnceViewed={
+          selectedBackend?.viewOnceViewed
+            ? async (message) => {
+                const viewed = await selectedBackend.viewOnceViewed!(message.chatId, message.id);
+                if (messagesOf.current === `${selectedChat.account}:${selectedChat.id}`) setMessages((prev) => upsert(prev, viewed));
+              }
+            : undefined
+        }
+        onSetDisappearing={
+          selectedBackend?.setDisappearing
+            ? async (secs) => {
+                const note = await selectedBackend.setDisappearing!(selectedChat.id, secs);
+                patchChat(selectedBackend, selectedChat.id, { disappearing: secs || undefined });
+                if (messagesOf.current === `${selectedChat.account}:${selectedChat.id}`) setMessages((prev) => upsert(prev, note));
+              }
+            : undefined
+        }
         onBlock={selectedBackend?.setBlocked ? (person, blocked) => askBlock(selectedChat.account, person, blocked) : undefined}
         onClearChat={selectedBackend?.clearChat ? () => askClearChat(selectedChat) : undefined}
         onDeleteChat={selectedBackend?.deleteChat ? (id, isGroup) => askDeleteChat({ account: selectedChat.account, id, isGroup }) : undefined}
@@ -1358,6 +1654,7 @@ function Shell() {
         onChange={setView}
         accounts={rail}
         active={unified ? null : active}
+        stickers={Boolean(stickerLibrary)}
         profiles={(unified ? ACCOUNT_IDS : [active])
           .map((id) => accounts[id])
           .filter((account) => account.status.linked && account.status.me !== null)}
@@ -1368,20 +1665,33 @@ function Shell() {
         }}
       />
 
-      <aside
-        ref={sidebarRef}
-        className="h-full shrink-0 overflow-hidden contain-strict"
-        style={{ width: sidebarWidth }}
-        aria-label={view === "chats" ? "Chat list" : "Settings"}
-      >
+      {view === "stickers" && stickerLibrary ? (
+        <main className="flex h-full min-w-0 flex-1 contain-strict">
+          <StickerManager
+            shelf={stickerLibrary}
+            network={signalLinked ? real.signal.stickers?.network : undefined}
+            onError={setError}
+            onMake={(pack, picture, gif) => setMakingSticker({ pack, picture, gif })}
+          />
+        </main>
+      ) : (
+        <>
+      <SidebarColumn max={maxSidebar} label={view === "chats" ? "Chat list" : "Settings"}>
         {view === "chats" && panel === "new-chat" ? (
           <NewChatPanel
             contacts={namedContacts}
             showAccount={showAccount}
             lookupNumber={lookupNumber}
             lookupLabel={numberBackend ? ACCOUNTS[numberBackend.account].label : undefined}
+            onNewGroup={groupBackend ? () => setPanel("new-group") : undefined}
             onBack={() => setPanel("chats")}
             onOpen={openContact}
+          />
+        ) : view === "chats" && panel === "new-group" && groupBackend ? (
+          <NewGroupPanel
+            contacts={namedContacts?.filter((c) => c.account === groupBackend.account) ?? null}
+            onBack={() => setPanel("new-chat")}
+            onCreate={createGroup}
           />
         ) : view === "chats" && panel === "starred" ? (
           <StarredPanel
@@ -1455,6 +1765,7 @@ function Shell() {
             accounts={ACCOUNT_IDS.map((id) => accounts[id])}
             onBack={() => setView("chats")}
             onLink={openLinking}
+            microphones={microphones}
             privacy={
               accounts.whatsapp.status.state === "connected" && real.whatsapp.privacy && real.whatsapp.setPrivacy
                 ? whatsappPrivacy
@@ -1462,18 +1773,11 @@ function Shell() {
             }
           />
         )}
-      </aside>
-
-      <ResizeHandle
-        target={sidebarRef}
-        width={sidebarWidth}
-        min={SIDEBAR_MIN}
-        max={maxSidebar}
-        onResize={setSidebarWidth}
-        onReset={() => setSidebarWidth(SIDEBAR_DEFAULT)}
-      />
+      </SidebarColumn>
 
       <main className="flex h-full min-w-0 flex-1 contain-strict">{main}</main>
+        </>
+      )}
 
       <ZoomToast zoom={zoomAnnounce} />
 
@@ -1516,6 +1820,17 @@ function Shell() {
         />
       ) : null}
       {shortcutsOpen ? <ShortcutsDialog onClose={() => setShortcutsOpen(false)} /> : null}
+      {makingSticker && stickerLibrary ? (
+        <StickerEditor
+          shelf={stickerLibrary}
+          pack={makingSticker.pack}
+          picture={makingSticker.picture}
+          making={makingSticker.gif ? "gif" : "sticker"}
+          onDone={() => setMakingSticker(null)}
+          onClose={() => setMakingSticker(null)}
+          onError={setError}
+        />
+      ) : null}
       {forwarding ? (
         <ForwardDialog
           messages={forwarding}

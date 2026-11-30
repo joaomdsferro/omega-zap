@@ -15,6 +15,10 @@ const MEMBERS_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 pub const OWN_AVATAR: &str = "me";
 /// Most messages a search returns, per account.
 pub const SEARCH_LIMIT: usize = 200;
+/// The most matches a search inside one chat gives: in practice, all of them.
+pub const CHAT_SEARCH_LIMIT: usize = 5000;
+/// How WhatsApp writes a mention of everyone in a group.
+pub const EVERYONE: &str = "@all";
 /// Messages read from the history database per scroll back.
 pub const OLDER_PAGE: usize = 100;
 /// The most chats WhatsApp lets you pin.
@@ -149,6 +153,44 @@ pub struct Reaction {
     pub emoji: String,
 }
 
+/// A WhatsApp sticker pack shared in a message: its stickers come in one zip.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedPack {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub publisher: String,
+    /// In the pack's order.
+    pub stickers: Vec<SharedSticker>,
+    /// The zip; `None` when the message came without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip: Option<CdnRef>,
+}
+
+/// One sticker of a shared pack: its file's name in the zip.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedSticker {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emojis: Vec<String>,
+    #[serde(default)]
+    pub animated: bool,
+    /// Lottie stickers can't be drawn here.
+    #[serde(default)]
+    pub lottie: bool,
+}
+
+/// A shared sticker pack as the UI shows it.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedPackDto {
+    pub id: String,
+    pub name: String,
+    pub publisher: String,
+    /// The stickers that can be added here.
+    pub count: usize,
+}
+
 /// A place shared in a message.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Place {
@@ -244,6 +286,70 @@ pub struct Content {
     pub contacts: Vec<ContactCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll: Option<Poll>,
+    /// "@all" in the text mentions everyone in the group (WhatsApp).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mentions_all: bool,
+    /// Not a message but a change of the chat's disappearing-message timer
+    /// to this many seconds (0 is off), shown as a line in the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker_pack: Option<SharedPack>,
+    /// `wa_media` is the HD version the sender's phone sent after the
+    /// standard one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hd: bool,
+    /// Words in the text that link somewhere else (Telegram's text links).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_links: Vec<TextLink>,
+    /// A photo or video that opens once (Signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_once: Option<ViewOnce>,
+    /// Not a message but a change to the group, shown as a line (Signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_note: Option<GroupNote>,
+}
+
+/// One change to a group, by the message's author: what it was (`added`,
+/// `title`, …), who it was done to, and what it became.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GroupNote {
+    pub kind: String,
+    #[serde(default)]
+    pub who: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+/// Where a view-once message stands.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewOnce {
+    /// Theirs, not opened yet: its attachment is kept until it is.
+    Unopened,
+    /// Opened, here or on another device: its attachment is gone.
+    Viewed,
+    /// Ours, sent from the phone: we can't open it either.
+    Sent,
+}
+
+/// A view-once message as the UI shows it.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewOnceDto {
+    pub state: ViewOnce,
+    /// The attachment, while it can still be opened.
+    pub attachment: Option<AttachmentDto>,
+}
+
+/// Part of a message's text that opens `url`, as Telegram's text links do.
+/// `start` and `length` count UTF-16 units, as Telegram and the UI do.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TextLink {
+    pub start: u32,
+    pub length: u32,
+    pub url: String,
 }
 
 /// What search looks at in a message: its text and, for a file, its name.
@@ -257,6 +363,10 @@ fn search_text(m: &StoredMessage) -> Option<String> {
         _ => None,
     }
 }
+
+/// The most people one search word stands for as a mention: a word in
+/// many names is short and finds plenty on its own.
+const MENTION_TERMS_PER_WORD: usize = 32;
 
 /// The words of a search, folded.
 pub fn search_words(query: &str) -> Vec<String> {
@@ -292,6 +402,21 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Content {
+    /// What is left of a message that disappeared.
+    pub fn wiped() -> Self {
+        Self { text: None, ..Self::text("", None) }
+    }
+
+    /// A line saying the chat's disappearing-message timer changed.
+    pub fn timer(secs: u32) -> Self {
+        Self { text: None, timer: Some(secs), ..Self::text("", None) }
+    }
+
+    /// A line saying how a group changed.
+    pub fn group_note(note: GroupNote) -> Self {
+        Self { text: None, group_note: Some(note), ..Self::text("", None) }
+    }
+
     pub fn text(text: impl Into<String>, reply_to: Option<ReplyRef>) -> Self {
         Self {
             kind: MsgKind::Text,
@@ -308,6 +433,13 @@ impl Content {
             place: None,
             contacts: Vec::new(),
             poll: None,
+            mentions_all: false,
+            timer: None,
+            sticker_pack: None,
+            hd: false,
+            text_links: Vec::new(),
+            view_once: None,
+            group_note: None,
         }
     }
 
@@ -327,13 +459,20 @@ impl Content {
             place: None,
             contacts: Vec::new(),
             poll: None,
+            mentions_all: false,
+            timer: None,
+            sticker_pack: None,
+            hd: false,
+            text_links: Vec::new(),
+            view_once: None,
+            group_note: None,
         }
     }
 
     /// A WhatsApp photo or file stored before its download reference was
     /// kept, so it cannot be fetched until history sends the message again.
     pub fn lacks_wa_file(&self) -> bool {
-        const NO_FILE: [&str; 5] = ["Location", "Live location", "Contact", "Contacts", "Poll"];
+        const NO_FILE: [&str; 6] = ["Location", "Live location", "Contact", "Contacts", "Poll", "Sticker pack"];
         self.wa_media.is_none()
             && self.attachments.is_empty()
             && match self.kind {
@@ -406,6 +545,10 @@ pub struct StoredMessage {
     /// Who has read a message of ours in a group, until everyone has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_by: Vec<String>,
+    /// When each person got and read a message of ours, as their receipts
+    /// said: what message info lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<Receipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,6 +556,42 @@ pub struct StoredMessage {
     /// When its sender last changed what it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_ms: Option<i64>,
+    /// How long it lasts once seen, in seconds, in a chat with disappearing
+    /// messages; sent counts as seen for ours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u32>,
+    /// When it disappears: set once its countdown starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// When one person got and read a message of ours.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub who: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_ms: Option<i64>,
+}
+
+/// Notes that `who` got, or read, a message at `at`. Reading it means they
+/// got it too. Earlier times are kept: a receipt can be sent again.
+fn note_receipt(message: &mut StoredMessage, who: &str, delivery: Delivery, at: i64) {
+    if delivery == Delivery::Sent {
+        return;
+    }
+    let receipt = match message.receipts.iter_mut().position(|r| r.who == who) {
+        Some(at) => &mut message.receipts[at],
+        None => {
+            message.receipts.push(Receipt { who: who.to_string(), delivered_ms: None, read_ms: None });
+            message.receipts.last_mut().expect("just pushed")
+        }
+    };
+    receipt.delivered_ms.get_or_insert(at);
+    if delivery == Delivery::Read {
+        receipt.read_ms.get_or_insert(at);
+    }
 }
 
 /// How a message was deleted. Kept rather than dropped, so a history replay
@@ -432,7 +611,12 @@ pub struct QuoteSource {
     pub sender: Option<String>,
     pub from_me: bool,
     pub ts_ms: i64,
+    /// How the quote shows it here.
     pub text: String,
+    /// Its own text, or caption when it has files.
+    pub body: String,
+    /// Its Signal files, as (type, file name).
+    pub files: Vec<(String, Option<String>)>,
 }
 
 /// What is needed to react to a message.
@@ -485,6 +669,31 @@ struct StoredChat {
     left: bool,
     /// Only the group's admins may change its name, description and picture.
     info_locked: bool,
+    /// Only the group's admins may add people (Signal).
+    add_locked: bool,
+    /// Invited to the group and not in it yet (Signal).
+    invited: Vec<String>,
+    /// Asked to join by the group's link, waiting for an admin (Signal).
+    requesting: Vec<String>,
+    /// A message request: someone we don't know wrote first, and we haven't
+    /// answered. Signal only.
+    request: bool,
+    /// The disappearing-message timer, in seconds; 0 is off.
+    expire_secs: u32,
+    /// When the timer was last set, so an older message doesn't undo it.
+    expire_set_ms: i64,
+    /// The latest reaction in the chat, which the chat list shows in place
+    /// of the last message while nothing newer came, as WhatsApp does.
+    last_reaction: Option<LastReaction>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct LastReaction {
+    at_ms: i64,
+    author: String,
+    emoji: String,
+    /// The message reacted to.
+    target: String,
 }
 
 /// A message pinned in a chat for everyone in it, or unpinned.
@@ -597,6 +806,27 @@ pub struct ChatSummary {
     pub left: bool,
     /// Its messages were cleared: none are coming from the phone.
     pub cleared: bool,
+    /// A message request, waiting to be accepted, deleted or blocked.
+    pub request: bool,
+    /// The disappearing-message timer, in seconds; 0 is off.
+    pub expire_secs: u32,
+    /// The latest reaction, as the list words it, when it came after the
+    /// last message: "Reacted ❤️ to “Hi”".
+    pub reaction_preview: Option<String>,
+    /// Our own chat, the one with ourselves (Note to Self, Message yourself).
+    pub is_me: bool,
+}
+
+fn attachment_dto(a: &MediaRef) -> AttachmentDto {
+    AttachmentDto {
+        kind: a.kind().to_string(),
+        mime: a.mime.clone(),
+        file_name: a.file_name.clone(),
+        size: a.size,
+        width: Some(a.width).filter(|w| *w > 0),
+        height: Some(a.height).filter(|h| *h > 0),
+        sticker_id: None,
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -672,11 +902,16 @@ pub struct MessageDto {
     /// The attachment's size in pixels, when known before it is fetched.
     pub media_width: Option<u32>,
     pub media_height: Option<u32>,
+    /// The photo or video is the HD version.
+    pub hd: bool,
     pub link_preview: Option<LinkPreviewDto>,
     /// Forwarding score: 0 when not forwarded.
     pub forwarded: u32,
     /// The people `text` mentions, as written there ("@Name").
     pub mentions: Vec<MentionDto>,
+    /// Words in `text` that link somewhere else.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub text_links: Vec<TextLink>,
     pub reactions: Vec<ReactionDto>,
     pub starred: bool,
     /// Taken back by its sender: only a placeholder is left.
@@ -690,6 +925,30 @@ pub struct MessageDto {
     pub contacts: Vec<ContactCard>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poll: Option<PollDto>,
+    /// A change of the chat's disappearing-message timer, in seconds (0 is off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timer: Option<u32>,
+    /// Seconds it lasts once seen, in a chat with disappearing messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u32>,
+    /// When it disappears, once its countdown started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sticker_pack: Option<SharedPackDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_once: Option<ViewOnceDto>,
+    /// Not a message: a change to the group, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+/// A disappearing-message timer in words, as Signal names its choices.
+pub fn timer_label(secs: u32) -> String {
+    const UNITS: [(u32, &str); 5] = [(604_800, "week"), (86_400, "day"), (3_600, "hour"), (60, "minute"), (1, "second")];
+    let (size, unit) = UNITS.iter().copied().find(|(size, _)| secs >= *size && secs % size == 0).unwrap_or((1, "second"));
+    let n = secs / size;
+    if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") }
 }
 
 /// A poll as the UI shows it.
@@ -775,6 +1034,36 @@ pub struct MemberDto {
     pub about: Option<String>,
 }
 
+/// Who got and read a message of ours, for its info panel.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageInfoDto {
+    pub sent_ms: i64,
+    pub is_group: bool,
+    pub status: Option<Delivery>,
+    /// Everyone it went to: those whose receipts came, then, in a group, the
+    /// members still to get it.
+    pub recipients: Vec<RecipientDto>,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipientDto {
+    pub id: String,
+    pub name: String,
+    pub avatar: Option<String>,
+    pub delivered_ms: Option<i64>,
+    pub read_ms: Option<i64>,
+}
+
+/// A group just made: its id, and who could not be added to it.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedGroupDto {
+    pub id: String,
+    pub not_added: Vec<String>,
+}
+
 /// A group's info, as the UI shows it beside the chat.
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -799,6 +1088,12 @@ pub struct GroupInfoDto {
     pub left: bool,
     /// Only admins may change its name, description and picture.
     pub info_locked: bool,
+    /// Only admins may add people.
+    pub add_locked: bool,
+    /// How many are invited and not in it yet.
+    pub invited: u32,
+    /// Who asked to join by the group's link.
+    pub requesting: Vec<String>,
 }
 
 /// Someone in a group, as a group lookup names them.
@@ -913,6 +1208,8 @@ pub struct ChatStore {
     chats: HashMap<String, StoredChat>,
     contact_names: HashMap<String, String>,
     push_names: HashMap<String, String>,
+    /// Ids that name someone also known by another id: WhatsApp LIDs to
+    /// phone numbers, Signal PNIs to ACIs.
     lid_to_pn: HashMap<String, String>,
     own_ids: Vec<String>,
     /// Whether pins, mutes and archives were replayed from app state. Caches
@@ -958,6 +1255,9 @@ pub struct ChatStore {
     /// Messages starred in app state before they arrived.
     #[serde(default)]
     pending_stars: HashSet<String>,
+    /// HD files that came before the message they upgrade, by its id.
+    #[serde(default)]
+    pending_hd: HashMap<String, CdnRef>,
     /// Messages pushed out of memory by newer ones, by chat: the history
     /// database keeps them.
     #[serde(skip)]
@@ -976,7 +1276,17 @@ pub struct ChatStore {
     /// People we blocked, as the server last listed them.
     #[serde(default)]
     blocked: HashSet<String>,
+    /// Messages in the history database that ran out before this time are
+    /// to be wiped there on the next save.
+    #[serde(skip)]
+    expire_db_before: Option<i64>,
+    /// What WhatsApp's own chat is called here: the app it belongs to.
+    #[serde(skip)]
+    official_name: &'static str,
 }
+
+/// WhatsApp's own account, which sends tips and security notices.
+const OFFICIAL_CHAT: &str = "0@s.whatsapp.net";
 
 /// Messages of a chat to delete from the history database: all up to
 /// `before_ms`, starred ones left when `keep_starred`.
@@ -1008,11 +1318,14 @@ impl Default for ChatStore {
             lists: Vec::new(),
             lists_synced: true,
             pending_stars: HashSet::new(),
+            pending_hd: HashMap::new(),
             evicted: Vec::new(),
             history_complete: HashSet::new(),
             cleared: HashMap::new(),
             purged: Vec::new(),
             blocked: HashSet::new(),
+            expire_db_before: None,
+            official_name: "",
         }
     }
 }
@@ -1123,6 +1436,11 @@ impl ChatStore {
         (done, total)
     }
 
+    /// Whether all of a chat's older history is here.
+    pub fn history_complete(&self, chat: &str) -> bool {
+        self.history_complete.contains(&self.canonical(chat))
+    }
+
     pub fn mark_history_complete(&mut self, chat: &str) {
         let chat = self.canonical(chat);
         self.history_complete.insert(chat);
@@ -1182,12 +1500,10 @@ impl ChatStore {
 
     pub fn canonical(&self, jid: &str) -> String {
         let jid = strip_device(jid);
-        if is_lid(&jid)
-            && let Some(pn) = self.lid_to_pn.get(&jid)
-        {
-            return pn.clone();
+        match self.lid_to_pn.get(&jid) {
+            Some(pn) => pn.clone(),
+            None => jid,
         }
-        jid
     }
 
     /// Records that a LID and a phone-number JID are the same person, merging
@@ -1199,7 +1515,15 @@ impl ChatStore {
             (_, _, true, true) => (b, a),
             _ => return,
         };
-        if self.lid_to_pn.get(&lid) == Some(&pn) {
+        self.learn_alias(&lid, &pn);
+    }
+
+    /// Records that `alias` names the same person as `id` from now on, and
+    /// merges any chat stored under `alias` into the one under `id`: a
+    /// WhatsApp LID and phone number, or a Signal PNI and ACI.
+    pub fn learn_alias(&mut self, alias: &str, id: &str) {
+        let (lid, pn) = (alias.to_string(), id.to_string());
+        if lid == pn || self.lid_to_pn.get(&lid) == Some(&pn) {
             return;
         }
         self.lid_to_pn.insert(lid.clone(), pn.clone());
@@ -1253,12 +1577,18 @@ impl ChatStore {
         if self.own_ids.contains(&jid) {
             return "You".into();
         }
-        self.contact_names
-            .get(&jid)
-            .or_else(|| self.push_names.get(&jid))
-            .cloned()
-            .or_else(|| format_phone(&jid))
-            .unwrap_or_else(|| "Unknown contact".into())
+        if jid == OFFICIAL_CHAT {
+            return self.official_name().into();
+        }
+        if let Some(name) = self.contact_names.get(&jid) {
+            return name.clone();
+        }
+        // Not in the address book: their own name is marked with "~", as on
+        // the phone, so it is plain that they are not saved.
+        if let Some(name) = self.push_names.get(&jid) {
+            return format!("~{name}");
+        }
+        format_phone(&jid).unwrap_or_else(|| "Unknown contact".into())
     }
 
     /// `text` with each mention swapped for "@Name", and the names swapped
@@ -1306,8 +1636,11 @@ impl ChatStore {
             if self.own_ids.contains(&jid) {
                 return Some(("You".into(), jid));
             }
-            if let Some(name) = self.contact_names.get(&jid).or_else(|| self.push_names.get(&jid)) {
+            if let Some(name) = self.contact_names.get(&jid) {
                 return Some((name.clone(), jid));
+            }
+            if let Some(name) = self.push_names.get(&jid) {
+                return Some((format!("~{name}"), jid));
             }
         }
         None
@@ -1356,7 +1689,7 @@ impl ChatStore {
             .map(|c| {
                 c.messages
                     .iter()
-                    .filter(|m| m.deleted.is_none())
+                    .filter(|m| m.deleted.is_none() && m.content.view_once.is_none())
                     .filter(|m| {
                         matches!(m.content.kind, MsgKind::Image | MsgKind::Media)
                             || !m.content.attachments.is_empty()
@@ -1426,8 +1759,59 @@ impl ChatStore {
             is_admin: participants.iter().any(|m| m.is_me && m.admin),
             left: chat.is_some_and(|c| c.left),
             info_locked: chat.is_some_and(|c| c.info_locked),
+            add_locked: chat.is_some_and(|c| c.add_locked),
+            invited: chat.map_or(0, |c| c.invited.len() as u32),
+            requesting: chat.map(|c| c.requesting.iter().map(|r| self.display_name(r)).collect()).unwrap_or_default(),
             participants,
             id,
+        }
+    }
+
+    /// Who got and read a message of ours, and when. None for a message
+    /// that is not ours or not kept.
+    pub fn message_info(&self, chat: &str, id: &str) -> Option<MessageInfoDto> {
+        let (stored, message) = self.find_message(chat, id)?;
+        if !message.from_me {
+            return None;
+        }
+        let person = |who: &str, delivered_ms, read_ms| {
+            let who = self.canonical(who);
+            RecipientDto {
+                name: self.display_name(&who),
+                avatar: self.chats.get(&who).and_then(|c| c.avatar_id.as_deref()).map(|pic| avatar_file(&who, pic)),
+                id: who,
+                delivered_ms,
+                read_ms,
+            }
+        };
+        let mut recipients: Vec<RecipientDto> =
+            message.receipts.iter().map(|r| person(&r.who, r.delivered_ms, r.read_ms)).collect();
+        if stored.is_group {
+            for member in &stored.participants {
+                let member = self.canonical(member);
+                if !self.own_ids.contains(&member) && !recipients.iter().any(|r| r.id == member) {
+                    recipients.push(person(&member, None, None));
+                }
+            }
+        }
+        Some(MessageInfoDto { sent_ms: message.ts_ms, is_group: stored.is_group, status: message.status, recipients })
+    }
+
+    /// Keeps who is invited to a group or asked to join it, and whether only
+    /// admins may add people (Signal).
+    pub fn set_group_waiting(&mut self, group: &str, invited: Vec<String>, requesting: Vec<String>, add_locked: bool) {
+        let requesting = requesting.iter().map(|r| self.canonical(r)).collect();
+        if let Some(chat) = self.chats.get_mut(&self.canonical(group)) {
+            chat.invited = invited;
+            chat.requesting = requesting;
+            chat.add_locked = add_locked;
+        }
+    }
+
+    /// Has a group's picture looked up again on the next round, after it changed.
+    pub fn avatar_stale(&mut self, chat: &str) {
+        if let Some(chat) = self.chats.get_mut(&self.canonical(chat)) {
+            chat.avatar_checked_ms = 0;
         }
     }
 
@@ -1453,7 +1837,21 @@ impl ChatStore {
 
     /// Whether the members of every group are due a lookup: once a day.
     pub fn participants_due(&self) -> bool {
-        self.participants_synced_ms < now_ms() - 24 * 3_600_000
+        self.participants_synced_ms < now_ms() - 24 * 3_600_000 || self.chats.values().any(|c| c.is_group && c.name.is_none())
+    }
+
+    /// Names a group we already list from the server's list of our groups:
+    /// one joined without history, or before it was renamed, has no name otherwise.
+    pub fn name_listed_group(&mut self, group: &str, subject: &str) -> bool {
+        let subject = subject.trim();
+        let group = self.canonical(group);
+        match self.chats.get_mut(&group) {
+            Some(chat) if !subject.is_empty() && chat.name.as_deref() != Some(subject) => {
+                chat.name = Some(subject.to_string());
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn set_participants_synced(&mut self) {
@@ -1613,6 +2011,21 @@ impl ChatStore {
         out.into_iter().map(|(_, group)| group).collect()
     }
 
+    /// A chat's disappearing-message timer, in seconds; 0 is off.
+    pub fn expire_secs(&self, chat: &str) -> u32 {
+        self.chats.get(chat).map_or(0, |c| c.expire_secs)
+    }
+
+    /// Names WhatsApp's own chat after the app the session belongs to, as
+    /// the phone does: "WhatsApp", or "WhatsApp Business".
+    pub fn set_official_name(&mut self, name: &'static str) {
+        self.official_name = name;
+    }
+
+    fn official_name(&self) -> &'static str {
+        if self.official_name.is_empty() { "WhatsApp" } else { self.official_name }
+    }
+
     fn chat_name(&self, id: &str, chat: &StoredChat) -> String {
         if chat.is_group {
             return chat.name.clone().unwrap_or_else(|| "Group".into());
@@ -1620,11 +2033,19 @@ impl ChatStore {
         if self.own_ids.contains(&id.to_string()) {
             return "You".into();
         }
-        self.contact_names
-            .get(id)
-            .or(chat.name.as_ref())
-            .or_else(|| self.push_names.get(id))
-            .cloned()
+        if id == OFFICIAL_CHAT {
+            return self.official_name().into();
+        }
+        if let Some(name) = self.contact_names.get(id) {
+            return name.clone();
+        }
+        // A chat with someone not in the address book shows the name they
+        // chose, marked with "~" as on the phone.
+        if let Some(name) = self.push_names.get(id) {
+            return format!("~{name}");
+        }
+        chat.name
+            .clone()
             .or_else(|| format_phone(id))
             .unwrap_or_else(|| "Unknown contact".into())
     }
@@ -1647,6 +2068,9 @@ impl ChatStore {
         }
         let mut message = incoming.message;
         message.starred |= self.pending_stars.remove(&message.id);
+        if let Some(file) = self.pending_hd.remove(&message.id) {
+            upgrade(&mut message, file);
+        }
         message.author_jid = incoming.sender.as_deref().map(|s| self.canonical(s));
         message.wire = (!message.from_me
             && (incoming.chat != chat_id || incoming.sender != message.author_jid))
@@ -1663,6 +2087,24 @@ impl ChatStore {
         }
         let chat = self.chats.entry(chat_id.clone()).or_default();
         chat.is_group |= incoming.is_group;
+        // Writing in a chat answers its message request.
+        if message.from_me {
+            chat.request = false;
+        }
+        if let Some(secs) = message.content.timer.or(message.expires_in)
+            && message.ts_ms >= chat.expire_set_ms
+        {
+            chat.expire_secs = secs;
+            chat.expire_set_ms = message.ts_ms;
+        }
+        // Ours count down from sending; others' from being read, which a
+        // message that comes already read was.
+        if let Some(secs) = message.expires_in
+            && message.expires_at_ms.is_none()
+            && (message.from_me || !count_unread)
+        {
+            message.expires_at_ms = Some(message.ts_ms + secs as i64 * 1000);
+        }
         if let Some(known) = chat.messages.iter_mut().find(|m| m.id == message.id) {
             if known.deleted.is_some() {
                 return None;
@@ -1679,7 +2121,8 @@ impl ChatStore {
                 known.content.wa_media = message.content.wa_media;
             }
             // Before every attachment, their kinds and quote authors were.
-            if known.content.attachments.len() < message.content.attachments.len()
+            // A view-once message's, once opened, never come back.
+            if known.content.view_once.is_none() && known.content.attachments.len() < message.content.attachments.len()
                 || known.content.attachments.iter().any(|a| a.kind.is_empty())
                     && known.content.attachments.len() == message.content.attachments.len()
             {
@@ -1932,9 +2375,43 @@ impl ChatStore {
         out.into_iter().map(|(_, dto)| dto).collect()
     }
 
+    /// What the history database looks for, for each word of `query`: the
+    /// word, or a mention of someone whose name has it, since a mention is
+    /// saved as "@<number>" (or "@<ACI>") and shown with the name only now.
+    pub fn search_terms(&self, query: &str) -> Vec<Vec<String>> {
+        search_words(query)
+            .into_iter()
+            .map(|word| {
+                let mut terms = vec![word.clone()];
+                if word.chars().count() < 2 {
+                    return terms;
+                }
+                let named = self.contact_names.iter().chain(&self.push_names).map(|(id, name)| (id.as_str(), name.as_str()));
+                let me = self.own_ids.iter().map(|id| (id.as_str(), "You"));
+                let mut people: Vec<&str> = named.chain(me).filter(|(_, name)| fold(name).contains(&word)).map(|(id, _)| id).collect();
+                people.sort_unstable();
+                people.dedup();
+                let lids = people.iter().flat_map(|pn| self.lid_to_pn.iter().filter(move |(_, to)| to == pn).map(|(lid, _)| lid.as_str()));
+                let numbers: Vec<String> = people.iter().copied().chain(lids).map(|id| format!("@{}", id.split('@').next().unwrap_or(id))).collect();
+                terms.extend(numbers.into_iter().take(MENTION_TERMS_PER_WORD));
+                terms
+            })
+            .collect()
+    }
+
+    /// Whether `m` has every one of `words`, either as saved or with its
+    /// mentions named.
+    fn has_words(&self, m: &StoredMessage, words: &[String]) -> bool {
+        let Some(text) = search_text(m) else { return false };
+        let saved = fold(&text);
+        let named = text.contains('@').then(|| fold(&self.with_mentions(&text).0));
+        words.iter().all(|word| saved.contains(word.as_str()) || named.as_ref().is_some_and(|named| named.contains(word.as_str())))
+    }
+
     /// Messages with every word of `query` in them, newest first, at most
-    /// `limit`. Case and accents are ignored: "nao" finds "Não". `saved` is
-    /// what the history database found, which memory may have newer copies of.
+    /// `limit`. Case and accents are ignored: "nao" finds "Não", and a name
+    /// finds its mentions. `saved` is what the history database found (with
+    /// `search_terms`), which memory may have newer copies of.
     pub fn search(&self, query: &str, only: Option<&str>, limit: usize, saved: Vec<(String, StoredMessage)>) -> Vec<StarredDto> {
         let words = search_words(query);
         if words.is_empty() {
@@ -1946,9 +2423,7 @@ impl ChatStore {
         let chats = self.chats.iter().filter(|(id, _)| !is_hidden_chat(id) && only.as_ref().is_none_or(|only| only == *id));
         for (id, chat) in chats {
             for m in chat.messages.iter().filter(|m| m.deleted.is_none()) {
-                let Some(text) = search_text(m) else { continue };
-                let text = fold(&text);
-                if words.iter().all(|word| text.contains(word.as_str())) {
+                if self.has_words(m, &words) {
                     seen.insert((id.clone(), m.id.clone()));
                     out.push((id.clone(), m.clone()));
                 }
@@ -1957,7 +2432,9 @@ impl ChatStore {
         for (chat, m) in saved {
             let chat = self.canonical(&chat);
             let in_memory = self.chats.get(&chat).is_some_and(|c| c.messages.iter().any(|known| known.id == m.id));
-            if is_hidden_chat(&chat) || in_memory || !seen.insert((chat.clone(), m.id.clone())) {
+            // The database matches mentions by number, which may be the
+            // start of a longer one.
+            if is_hidden_chat(&chat) || in_memory || !self.has_words(&m, &words) || !seen.insert((chat.clone(), m.id.clone())) {
                 continue;
             }
             out.push((chat, m));
@@ -2066,6 +2543,21 @@ impl ChatStore {
         Some(self.chat_notice(&chat_id, stored, body))
     }
 
+    /// A reaction as the chat list words it: "You reacted 👍 to “Hi”",
+    /// "Reacted ❤️ to “Hi”", or with who in a group.
+    fn reaction_line(&self, chat: &StoredChat, reaction: &LastReaction) -> Option<String> {
+        let message = chat.messages.iter().find(|m| m.id == reaction.target && m.deleted.is_none())?;
+        let quote = shorten(&self.with_mentions(&message.content.preview()).0, NOTICE_QUOTE_CHARS);
+        let emoji = &reaction.emoji;
+        Some(if self.own_ids.contains(&reaction.author) {
+            format!("You reacted {emoji} to \u{201c}{quote}\u{201d}")
+        } else if chat.is_group {
+            format!("{} reacted {emoji} to \u{201c}{quote}\u{201d}", self.display_name(&reaction.author))
+        } else {
+            format!("Reacted {emoji} to \u{201c}{quote}\u{201d}")
+        })
+    }
+
     /// The chat a pin, mute or archive applies to. These can arrive before the
     /// chat has any message.
     fn chat_for_state(&mut self, jid: &str) -> Option<&mut StoredChat> {
@@ -2140,6 +2632,85 @@ impl ChatStore {
         changed
     }
 
+    /// Sets a chat's disappearing-message timer as of `at_ms`, unless it was
+    /// set later already. Returns whether it changed.
+    pub fn set_timer(&mut self, jid: &str, is_group: bool, secs: u32, at_ms: i64) -> bool {
+        let jid = self.canonical(jid);
+        if is_hidden_chat(&jid) {
+            return false;
+        }
+        let chat = self.chats.entry(jid).or_default();
+        chat.is_group |= is_group;
+        if at_ms < chat.expire_set_ms {
+            return false;
+        }
+        chat.expire_set_ms = at_ms;
+        std::mem::replace(&mut chat.expire_secs, secs) != secs
+    }
+
+    /// Wipes the messages whose time ran out, keeping each as a hidden
+    /// tombstone so a replay doesn't bring it back. Returns the chats they
+    /// were in, with when each was sent; older ones in the history database
+    /// go on the next save.
+    pub fn sweep_expired(&mut self, now: i64) -> Vec<(String, Vec<i64>)> {
+        let mut touched = Vec::new();
+        for (id, chat) in &mut self.chats {
+            let mut gone = Vec::new();
+            for m in chat.messages.iter_mut().filter(|m| m.deleted.is_none() && m.expires_at_ms.is_some_and(|at| at <= now)) {
+                m.deleted = Some(Deletion::ForMe);
+                m.content = Content::wiped();
+                m.reactions.clear();
+                m.starred = false;
+                gone.push(m.ts_ms);
+            }
+            if !gone.is_empty() {
+                touched.push((id.clone(), gone));
+            }
+        }
+        self.expire_db_before = Some(now);
+        touched
+    }
+
+    /// When the next message here disappears, if one is counting down.
+    pub fn next_expiry(&self) -> Option<i64> {
+        self.chats
+            .values()
+            .flat_map(|c| &c.messages)
+            .filter(|m| m.deleted.is_none())
+            .filter_map(|m| m.expires_at_ms)
+            .min()
+    }
+
+    pub fn is_blocked(&self, jid: &str) -> bool {
+        self.blocked.contains(&self.canonical(jid))
+    }
+
+    /// Whether a chat is here at all, messages or not.
+    pub fn has_chat(&self, jid: &str) -> bool {
+        self.chats.contains_key(&self.canonical(jid))
+    }
+
+    /// Whether the phone's contact list names them.
+    pub fn is_saved_contact(&self, jid: &str) -> bool {
+        self.contact_names.contains_key(&self.canonical(jid))
+    }
+
+    pub fn is_request(&self, jid: &str) -> bool {
+        self.chats.get(&self.canonical(jid)).is_some_and(|c| c.request)
+    }
+
+    /// Marks a chat as a message request, or answered. Returns whether it changed.
+    pub fn set_request(&mut self, jid: &str, request: bool) -> bool {
+        let jid = self.canonical(jid);
+        match self.chats.get_mut(&jid) {
+            Some(chat) if chat.request != request => {
+                chat.request = request;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_blocked(&mut self, jid: &str, blocked: bool) {
         let jid = self.canonical(jid);
         if blocked {
@@ -2159,6 +2730,17 @@ impl ChatStore {
         if let Some(chat) = self.chat_for_state(jid) {
             chat.muted_until_ms = muted_until_ms;
         }
+    }
+
+    /// Lists a group we just made, at the top, before any message is in it.
+    pub fn add_created_group(&mut self, jid: &str, name: &str) {
+        let chat_id = self.canonical(jid);
+        self.cleared.remove(&chat_id);
+        let chat = self.chats.entry(chat_id).or_default();
+        chat.is_group = true;
+        chat.name = Some(name.trim().to_string());
+        chat.left = false;
+        chat.last_ts_ms = chat.last_ts_ms.max(now_ms());
     }
 
     /// Names a group chat from its metadata, which can arrive before any message.
@@ -2311,10 +2893,22 @@ impl ChatStore {
         delivery: Delivery,
         reader: Option<&str>,
     ) -> Vec<MessageDto> {
-        let chat_id = self.canonical(chat);
         let reader = reader.map(|r| self.canonical(r));
         if reader.as_ref().is_some_and(|r| self.own_ids.contains(r)) {
             return Vec::new();
+        }
+        let named = |chat: &StoredChat| chat.messages.iter().any(|m| m.from_me && ids.contains(&m.id));
+        let mut chat_id = self.canonical(chat);
+        // A receipt can name the chat by a LID not yet tied to the number the
+        // chat is kept under. Message ids are random, so they find it.
+        if !self.chats.get(&chat_id).is_some_and(named) {
+            match self.chats.iter().find(|(_, stored)| named(stored)) {
+                Some((id, _)) => chat_id = id.clone(),
+                None => {
+                    log::info!("receipt for {} message(s) in {chat} matched none kept here", ids.len());
+                    return Vec::new();
+                }
+            }
         }
         let Some(stored) = self.chats.get_mut(&chat_id) else {
             return Vec::new();
@@ -2327,10 +2921,24 @@ impl ChatStore {
                 named.map(|m| m.ts_ms).max()
             })
             .flatten();
+        // One to one, a receipt with no sender is from the other person.
+        let who = reader.clone().or_else(|| (!is_group).then(|| chat_id.clone()));
+        let now = now_ms();
         let mut changed = Vec::new();
         for message in stored.messages.iter_mut().filter(|m| m.from_me) {
-            let covered = ids.contains(&message.id) || up_to.is_some_and(|ts| message.ts_ms <= ts);
-            if !covered || message.status == Some(Delivery::Read) {
+            let named = ids.contains(&message.id);
+            let covered = named || up_to.is_some_and(|ts| message.ts_ms <= ts);
+            if !covered {
+                continue;
+            }
+            // Older messages it covers only when it moves them on: one read
+            // long ago, from before receipts were kept, is not read now.
+            if let Some(who) = &who
+                && (named || message.status.is_none_or(|s| s < delivery))
+            {
+                note_receipt(message, who, delivery, now);
+            }
+            if message.status == Some(Delivery::Read) {
                 continue;
             }
             let mut delivery = delivery;
@@ -2428,6 +3036,15 @@ impl ChatStore {
         }
     }
 
+    /// Undoes [`Self::claim_member_check`] after a lookup that failed, so the
+    /// next read receipt tries again instead of waiting out the TTL.
+    pub fn release_member_check(&mut self, chat: &str) {
+        let chat_id = self.canonical(chat);
+        if let Some(stored) = self.chats.get_mut(&chat_id) {
+            stored.members_checked_ms = 0;
+        }
+    }
+
     /// Records how many people are in a group, us included. Returns the
     /// messages that everyone turns out to have read.
     pub fn set_group_members(&mut self, chat: &str, members: u32) -> Vec<MessageDto> {
@@ -2452,7 +3069,7 @@ impl ChatStore {
 
     /// Like [`Self::apply_receipt`], for receipts that don't say which chat
     /// the messages are in.
-    pub fn apply_receipt_anywhere(&mut self, ids: &[String], delivery: Delivery) -> Vec<MessageDto> {
+    pub fn apply_receipt_anywhere(&mut self, ids: &[String], delivery: Delivery, reader: Option<&str>) -> Vec<MessageDto> {
         let chats: Vec<String> = self
             .chats
             .iter()
@@ -2461,7 +3078,7 @@ impl ChatStore {
             .collect();
         chats
             .iter()
-            .flat_map(|chat| self.apply_receipt(chat, ids, delivery, None))
+            .flat_map(|chat| self.apply_receipt(chat, ids, delivery, reader))
             .collect()
     }
 
@@ -2476,6 +3093,10 @@ impl ChatStore {
 
     pub fn media(&self, chat: &str, id: &str, index: usize) -> Option<MediaRef> {
         self.find_message(chat, id)?.1.content.attachments.get(index).cloned()
+    }
+
+    pub fn sticker_pack(&self, chat: &str, id: &str) -> Option<SharedPack> {
+        self.find_message(chat, id)?.1.content.sticker_pack.clone()
     }
 
     pub fn wa_media(&self, chat: &str, id: &str) -> Option<CdnRef> {
@@ -2526,6 +3147,8 @@ impl ChatStore {
             from_me: message.from_me,
             ts_ms: message.ts_ms,
             text: message.content.preview(),
+            body: message.content.text.clone().unwrap_or_default(),
+            files: message.content.attachments.iter().map(|a| (a.mime.clone(), a.file_name.clone())).collect(),
         })
     }
 
@@ -2600,6 +3223,23 @@ impl ChatStore {
     /// photo or file keeps its file and takes the new caption. Ignored for
     /// someone else's message, a deleted one, or an edit older than the
     /// one shown. Returns the message when it changed.
+    /// Puts the HD version of a photo or video in place of the standard file
+    /// the message came with. Returns the message when it changed; one not
+    /// here yet gets it when it comes.
+    pub fn upgrade_to_hd(&mut self, chat: &str, id: &str, file: CdnRef) -> Option<MessageDto> {
+        let chat_id = self.canonical(chat);
+        let Some(message) = self.chats.get_mut(&chat_id).and_then(|c| c.messages.iter_mut().find(|m| m.id == id)) else {
+            self.pending_hd.insert(id.to_string(), file);
+            return None;
+        };
+        if message.deleted.is_some() || message.content.wa_media.as_ref().is_some_and(|known| known.sha256 == file.sha256) {
+            return None;
+        }
+        upgrade(message, file);
+        let message = message.clone();
+        Some(self.to_dto(&chat_id, &message))
+    }
+
     pub fn edit_message(&mut self, chat: &str, id: &str, editor: Option<&str>, new: Content, at_ms: i64) -> Option<MessageDto> {
         let chat_id = self.canonical(chat);
         let editor = editor.map(|e| self.canonical(e));
@@ -2633,26 +3273,37 @@ impl ChatStore {
     }
 
     /// Sets or clears one person's reaction. Returns the message when it is known.
+    /// `at_ms`, when the reaction was made, puts it in the chat list; one
+    /// from history, without it, doesn't.
     pub fn set_reaction(
         &mut self,
         chat: &str,
         id: &str,
         author: &str,
         emoji: Option<&str>,
+        at_ms: Option<i64>,
     ) -> Option<MessageDto> {
         let chat_id = self.canonical(chat);
         let author = self.canonical(author);
-        let message = self
-            .chats
-            .get_mut(&chat_id)?
-            .messages
-            .iter_mut()
-            .find(|m| m.id == id)?;
+        let chat = self.chats.get_mut(&chat_id)?;
+        let message = chat.messages.iter_mut().find(|m| m.id == id)?;
         message.reactions.retain(|r| r.author != author);
         if let Some(emoji) = emoji {
-            message.reactions.push(Reaction { author, emoji: emoji.to_string() });
+            message.reactions.push(Reaction { author: author.clone(), emoji: emoji.to_string() });
         }
         let message = message.clone();
+        match (emoji, at_ms) {
+            (Some(emoji), Some(at_ms)) if chat.last_reaction.as_ref().is_none_or(|last| last.at_ms <= at_ms) => {
+                chat.last_reaction = Some(LastReaction { at_ms, author, emoji: emoji.to_string(), target: id.to_string() });
+            }
+            // Taken back: the list goes back to the last message.
+            (None, _) => {
+                if chat.last_reaction.as_ref().is_some_and(|last| last.author == author && last.target == id) {
+                    chat.last_reaction = None;
+                }
+            }
+            _ => {}
+        }
         Some(self.to_dto(&chat_id, &message))
     }
 
@@ -2770,6 +3421,12 @@ impl ChatStore {
         };
         let unread = std::mem::take(&mut stored.unread) as usize;
         stored.marked_unread = false;
+        let now = now_ms();
+        for m in stored.messages.iter_mut().filter(|m| !m.from_me && m.expires_at_ms.is_none()) {
+            if let Some(secs) = m.expires_in {
+                m.expires_at_ms = Some(now + secs as i64 * 1000);
+            }
+        }
         stored
             .messages
             .iter()
@@ -2792,6 +3449,28 @@ impl ChatStore {
             .iter()
             .find(|(_, chat)| chat.messages.iter().any(|m| m.id == id))
             .map(|(chat_id, _)| chat_id.clone())
+    }
+
+    /// Our messages in a chat numbered up to `max_id` and not yet shown read,
+    /// on networks that number a chat's messages in order (Telegram).
+    pub fn own_read_up_to(&self, chat: &str, max_id: i32) -> Vec<String> {
+        let Some(chat) = self.chats.get(&self.canonical(chat)) else { return Vec::new() };
+        chat.messages
+            .iter()
+            .filter(|m| m.from_me && m.status < Some(Delivery::Read))
+            .filter(|m| m.id.parse::<i32>().is_ok_and(|id| id <= max_id))
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    /// Every chat with a message of this id, for networks where ids are only
+    /// unique within some chats (Telegram's channels number their own).
+    pub fn chats_with(&self, id: &str) -> Vec<String> {
+        self.chats
+            .iter()
+            .filter(|(_, chat)| chat.messages.iter().any(|m| m.id == id))
+            .map(|(chat_id, _)| chat_id.clone())
+            .collect()
     }
 
     /// Unread messages in the chats the list shows, muted ones left out.
@@ -2824,16 +3503,25 @@ impl ChatStore {
                 let last = chat.messages.iter().rev().find(|m| m.deleted != Some(Deletion::ForMe));
                 let preview = last.map(|m| self.with_mentions(&deleted_or_preview(m)).0).unwrap_or_default();
                 let last_message = match last {
+                    Some(m) if m.content.timer.is_some() => self.timer_line(m),
+                    Some(m) if m.content.group_note.is_some() => self.group_note_line(m).unwrap_or_default(),
                     Some(m) if chat.is_group && !m.from_me => match &m.author_jid {
                         Some(author) => format!("{}: {preview}", self.display_name(author)),
                         None => preview,
                     },
                     _ => preview,
                 };
+                let reaction_preview = chat
+                    .last_reaction
+                    .as_ref()
+                    .filter(|r| r.at_ms >= last.map_or(chat.last_ts_ms, |m| m.ts_ms))
+                    .and_then(|r| self.reaction_line(chat, r));
                 ChatSummary {
+                    reaction_preview,
                     id: id.clone(),
                     name: self.chat_name(id, chat),
                     last_message,
+                    is_me: self.own_ids.contains(id),
                     last_at: last.map_or(chat.last_ts_ms, |m| m.ts_ms),
                     last_from_me: last.is_some_and(|m| m.from_me),
                     last_status: last.and_then(|m| m.status),
@@ -2843,7 +3531,12 @@ impl ChatStore {
                     muted: chat.muted_until_ms.is_some_and(|until| until > now),
                     archived: chat.archived,
                     is_group: chat.is_group,
-                    avatar: chat.avatar_id.as_deref().map(|pic| avatar_file(id, pic)),
+                    // Our own chat has our picture, which is kept apart from the chats'.
+                    avatar: chat
+                        .avatar_id
+                        .as_deref()
+                        .map(|pic| avatar_file(id, pic))
+                        .or_else(|| self.own_ids.contains(id).then(|| self.own_avatar()).flatten()),
                     favorite: favorites.contains(id),
                     lists: lists
                         .iter()
@@ -2853,6 +3546,8 @@ impl ChatStore {
                     blocked: self.blocked.contains(id),
                     left: chat.left,
                     cleared: self.cleared.contains_key(id),
+                    request: chat.request,
+                    expire_secs: chat.expire_secs,
                 }
             })
             .collect();
@@ -2884,9 +3579,20 @@ impl ChatStore {
             _ => (None, None),
         };
         let photo = m.content.wa_media.as_ref().filter(|r| r.kind.is_none());
+        let mut text_links = Vec::new();
         let (text, mentions) = match &m.content.text {
             Some(text) => {
-                let (text, names) = self.with_mentions(text);
+                let (named, mut names) = self.with_mentions(text);
+                // Names swapped in move what follows, so the links' places
+                // only hold for the text as it came.
+                if named == *text {
+                    text_links = m.content.text_links.clone();
+                }
+                let text = named;
+                // Everyone, which opens no one's contact info.
+                if m.content.mentions_all && text.contains(EVERYONE) {
+                    names.push(MentionDto { text: EVERYONE.into(), id: String::new() });
+                }
                 (Some(text), names)
             }
             None => (None, Vec::new()),
@@ -2905,6 +3611,7 @@ impl ChatStore {
                 .flatten(),
             text,
             mentions,
+            text_links,
             image_label,
             media_label,
             voice_seconds: m.content.voice_seconds,
@@ -2925,24 +3632,22 @@ impl ChatStore {
                 }
             }),
             status: m.status,
-            has_media: !m.content.attachments.is_empty() || m.content.wa_media.is_some(),
-            attachments: m
-                .content
-                .attachments
-                .iter()
-                .map(|a| AttachmentDto {
-                    kind: a.kind().to_string(),
-                    mime: a.mime.clone(),
-                    file_name: a.file_name.clone(),
-                    size: a.size,
-                    width: Some(a.width).filter(|w| *w > 0),
-                    height: Some(a.height).filter(|h| *h > 0),
-                    sticker_id: None,
-                })
-                .chain(m.content.wa_media.as_ref().and_then(CdnRef::attachment))
-                .collect(),
+            // A view-once file is only reached through `view_once`, so no
+            // preview, gallery or download fetches it.
+            has_media: m.content.view_once.is_none() && (!m.content.attachments.is_empty() || m.content.wa_media.is_some()),
+            attachments: if m.content.view_once.is_some() {
+                Vec::new()
+            } else {
+                m.content
+                    .attachments
+                    .iter()
+                    .map(attachment_dto)
+                    .chain(m.content.wa_media.as_ref().and_then(CdnRef::attachment))
+                    .collect()
+            },
             media_width: photo.map(|r| r.width).filter(|w| *w > 0),
             media_height: photo.map(|r| r.height).filter(|h| *h > 0),
+            hd: m.content.hd,
             link_preview: m.content.link.as_ref().map(|l| LinkPreviewDto {
                 url: l.url.clone(),
                 title: l.title.clone(),
@@ -2958,6 +3663,95 @@ impl ChatStore {
             place: m.content.place.clone(),
             contacts: m.content.contacts.clone(),
             poll: m.content.poll.as_ref().map(|poll| self.poll_dto(poll)),
+            timer: m.content.timer,
+            expires_in: m.expires_in.filter(|_| m.deleted.is_none()),
+            expires_at: m.expires_at_ms.filter(|_| m.deleted.is_none()),
+            sticker_pack: m.content.sticker_pack.as_ref().filter(|_| m.deleted.is_none()).map(|p| SharedPackDto {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                publisher: p.publisher.clone(),
+                count: p.stickers.iter().filter(|s| !s.lottie).count(),
+            }),
+            notice: self.group_note_line(m),
+            view_once: m.content.view_once.filter(|_| m.deleted.is_none()).map(|state| ViewOnceDto {
+                state,
+                attachment: (state == ViewOnce::Unopened).then(|| m.content.attachments.first().map(attachment_dto)).flatten(),
+            }),
+        }
+    }
+
+    /// Opens a view-once message for good: it is marked viewed and its
+    /// attachments forgotten. Returns it as the UI sees it now, with the
+    /// attachments it had, whose files should go; None when it was not
+    /// waiting to be opened.
+    pub fn view_once_opened(&mut self, chat: &str, id: &str) -> Option<(MessageDto, Vec<MediaRef>)> {
+        let chat_id = self.canonical(chat);
+        let message = self.chats.get_mut(&chat_id)?.messages.iter_mut().find(|m| m.id == id)?;
+        if message.content.view_once != Some(ViewOnce::Unopened) {
+            return None;
+        }
+        message.content.view_once = Some(ViewOnce::Viewed);
+        let files = std::mem::take(&mut message.content.attachments);
+        let message = message.clone();
+        Some((self.to_dto(&chat_id, &message), files))
+    }
+
+    /// Whether a message is view-once, so its file can't be saved, opened
+    /// elsewhere or forwarded.
+    pub fn is_view_once(&self, chat: &str, id: &str) -> bool {
+        self.find_message(chat, id).is_some_and(|(_, m)| m.content.view_once.is_some())
+    }
+
+    /// A change to a group in words, as Signal's apps say it: "Ana added Rui".
+    pub fn group_note_line(&self, m: &StoredMessage) -> Option<String> {
+        let note = m.content.group_note.as_ref()?;
+        let by = if m.from_me { "You".to_string() } else { m.author_jid.as_deref().map_or("Someone".into(), |a| self.display_name(a)) };
+        let who = || match note.who.as_deref().map(|w| self.display_name(w)) {
+            Some(name) if name == "You" => "you".to_string(),
+            Some(name) => name,
+            None => "someone".into(),
+        };
+        let value = note.value.as_deref().unwrap_or("");
+        let only = |v: &str| if v == "admins" { "Only admins" } else { "All members" };
+        Some(match note.kind.as_str() {
+            "added" => format!("{by} added {}", who()),
+            "joined" => format!("{by} joined the group"),
+            "left" => format!("{by} left the group"),
+            "removed" => format!("{by} removed {}", who()),
+            "promoted" => format!("{by} made {} an admin", who()),
+            "demoted" => format!("{by} revoked admin privileges from {}", who()),
+            "invited" => format!("{by} invited {} to the group", who()),
+            "declined" => format!("{by} declined the invitation to the group"),
+            "uninvited" => format!("{by} revoked the invitation for {}", who()),
+            "accepted" if note.who.is_some() => format!("{} joined the group", who()),
+            "accepted" => format!("{by} accepted an invitation to the group"),
+            "title" => format!("{by} changed the group name to “{value}”"),
+            "avatar" if value == "removed" => format!("{by} removed the group picture"),
+            "avatar" => format!("{by} changed the group picture"),
+            "description" if note.value.is_some() => format!("{by} changed the group description"),
+            "description" => format!("{by} removed the group description"),
+            "edit_access" => format!("{by} changed who can edit group info to “{}”", only(value)),
+            "add_access" => format!("{by} changed who can add members to “{}”", only(value)),
+            "link" if value == "on" => format!("{by} turned on the group link"),
+            "link" if value == "approval" => format!("{by} turned on the group link with admin approval"),
+            "link" => format!("{by} turned off the group link"),
+            "requested" => format!("{} asked to join through the group link", who()),
+            "request_cancelled" => format!("{by} canceled their request to join"),
+            "request_denied" => format!("{by} denied a request to join from {}", who()),
+            "approved" => format!("{by} approved a request to join from {}", who()),
+            "announcements" if value == "on" => format!("{by} changed the group settings to only allow admins to send messages"),
+            "announcements" => format!("{by} changed the group settings to allow all members to send messages"),
+            "ended" => format!("{by} ended the group"),
+            _ => return None,
+        })
+    }
+
+    /// A timer change as the chat list says it.
+    fn timer_line(&self, m: &StoredMessage) -> String {
+        let who = if m.from_me { "You".to_string() } else { m.author_jid.as_deref().map_or("Someone".into(), |a| self.display_name(a)) };
+        match m.content.timer {
+            Some(0) | None => format!("{who} turned off disappearing messages"),
+            Some(secs) => format!("{who} set disappearing messages to {}", timer_label(secs)),
         }
     }
 
@@ -3020,6 +3814,19 @@ fn deleted_or_preview(message: &StoredMessage) -> String {
 
 /// Files a message in order. Returns what no longer fits in memory, for
 /// the history database.
+/// Gives a photo or video its HD file. The size the sender gave for the
+/// standard one is kept when the HD copy says none.
+fn upgrade(message: &mut StoredMessage, mut file: CdnRef) {
+    if let Some(known) = &message.content.wa_media {
+        if file.width == 0 || file.height == 0 {
+            (file.width, file.height) = (known.width, known.height);
+        }
+        file.kind = known.kind.clone();
+    }
+    message.content.wa_media = Some(file);
+    message.content.hd = true;
+}
+
 fn insert_message(chat: &mut StoredChat, message: StoredMessage) -> Vec<StoredMessage> {
     if chat.messages.iter().any(|m| m.id == message.id) {
         return Vec::new();
@@ -3057,10 +3864,54 @@ mod tests {
                 reactions: Vec::new(),
                 wire: None,
                 read_by: Vec::new(),
+                receipts: Vec::new(),
                 starred: false,
                 deleted: None,
                 edited_ms: None,
+                expires_in: None,
+                expires_at_ms: None,
             },
+        }
+    }
+
+    fn photo_file(sha256: &str, width: u32) -> CdnRef {
+        CdnRef {
+            path: "/v/x".into(),
+            key: "a2V5".into(),
+            sha256: sha256.into(),
+            enc_sha256: "ZW5j".into(),
+            size: 1,
+            mime: Some("image/jpeg".into()),
+            width,
+            height: width,
+            kind: None,
+            file_name: None,
+        }
+    }
+
+    #[test]
+    fn hd_copies_replace_the_file_whenever_they_come() {
+        let chat = "351900000000@s.whatsapp.net";
+        let mut store = ChatStore::default();
+        for (id, hd_first) in [("a", false), ("b", true)] {
+            if hd_first {
+                assert!(store.upgrade_to_hd(chat, id, photo_file("hd", 0)).is_none());
+            }
+            let mut sd = incoming(chat, id, 1_000, true);
+            sd.message.content = Content::media(MsgKind::Image, "Photo", None);
+            sd.message.content.wa_media = Some(photo_file("sd", 800));
+            store.ingest(sd, false);
+            if !hd_first {
+                assert!(store.upgrade_to_hd(chat, id, photo_file("hd", 0)).is_some_and(|dto| dto.hd));
+                assert!(store.upgrade_to_hd(chat, id, photo_file("hd", 0)).is_none(), "already HD");
+            }
+        }
+        let messages = &store.chats[chat].messages;
+        assert_eq!(messages.len(), 2);
+        for m in messages {
+            let file = m.content.wa_media.as_ref().unwrap();
+            assert!(m.content.hd, "{}", m.id);
+            assert_eq!((file.sha256.as_str(), file.width), ("hd", 800), "{}", m.id);
         }
     }
 
@@ -3136,14 +3987,46 @@ mod tests {
         store.set_own_ids(["351922222222@s.whatsapp.net".to_string()]);
         let (text, names) =
             store.with_mentions("@68689445540020 e @351911111111, @351922222222 @99999999 mail@351911111111");
-        assert_eq!(text, "@Rui Silva e @Maya, @You @99999999 mail@351911111111");
+        assert_eq!(text, "@Rui Silva e @~Maya, @You @99999999 mail@351911111111");
         let names: Vec<_> = names.iter().map(|m| m.text.as_str()).collect();
-        assert_eq!(names, ["@Rui Silva", "@Maya", "@You"]);
+        assert_eq!(names, ["@Rui Silva", "@~Maya", "@You"]);
 
         let aci = "0a1b2c3d-0000-4000-8000-00000000abcd";
         store.set_contact_name(aci, "Inês");
         let (text, _) = store.with_mentions(&format!("olá @{aci}!"));
         assert_eq!(text, "olá @Inês!");
+    }
+
+    #[test]
+    fn unsaved_people_are_marked_with_a_tilde() {
+        let mut store = ChatStore::default();
+        store.set_contact_name("351900000000@s.whatsapp.net", "Rui Silva");
+        store.set_push_name("351911111111@s.whatsapp.net", "Maya");
+
+        assert_eq!(store.display_name("351900000000@s.whatsapp.net"), "Rui Silva");
+        assert_eq!(store.display_name("351911111111@s.whatsapp.net"), "~Maya");
+        assert_eq!(store.display_name("351933333333@s.whatsapp.net"), "+351933333333");
+
+        store.ingest(incoming("351911111111@s.whatsapp.net", "a", 1, false), false);
+        assert_eq!(store.list_chats()[0].name, "~Maya");
+        let person = store.person("351911111111@s.whatsapp.net");
+        assert_eq!((person.name.as_str(), person.saved), ("~Maya", false));
+    }
+
+    #[test]
+    fn a_signal_chat_started_by_number_joins_the_account_chat() {
+        let mut store = ChatStore::default();
+        let (pni, aci) = ("11111111-0000-4000-8000-000000000000", "22222222-0000-4000-8000-000000000000");
+        store.ingest(incoming(pni, "1", 1, true), false);
+        store.ingest(incoming(aci, "2", 2, false), false);
+        assert_eq!(store.list_chats().len(), 2);
+        store.learn_alias(pni, aci);
+        let chats = store.list_chats();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, aci);
+        // Later messages to the number land in the same chat.
+        store.ingest(incoming(pni, "3", 3, true), false);
+        assert_eq!(store.list_chats().len(), 1);
     }
 
     #[test]
@@ -3159,6 +4042,28 @@ mod tests {
         assert_eq!(ids("nao amanha"), ["a"]);
         assert!(ids("  ").is_empty());
         assert!(ids("ninguém").is_empty());
+    }
+
+    #[test]
+    fn search_finds_a_mention_by_name() {
+        let mut store = ChatStore::default();
+        store.learn_mapping("68689445540020@lid", "351900000000@s.whatsapp.net");
+        store.set_contact_name("351900000000@s.whatsapp.net", "Rui Silva");
+        for (id, ts, text) in [("a", 1, "falei com @68689445540020 hoje"), ("b", 2, "@351900000000 vens?"), ("c", 3, "@3519000000001 não")] {
+            let mut message = incoming("120363000000000000@g.us", id, ts, false);
+            message.message.content = Content::text(text, None);
+            store.ingest(message, false);
+        }
+        let ids = |query: &str| store.search(query, None, 10, Vec::new()).into_iter().map(|f| f.message.id).collect::<Vec<_>>();
+        assert_eq!(ids("rui"), ["b", "a"]);
+        assert_eq!(ids("silva hoje"), ["a"]);
+        assert_eq!(ids("351900000000"), ["c", "b"]);
+
+        let terms = store.search_terms("Rui");
+        assert_eq!(terms.len(), 1);
+        let mut rui = terms[0].clone();
+        rui.sort();
+        assert_eq!(rui, ["@351900000000", "@68689445540020", "rui"]);
     }
 
     #[test]
@@ -3289,6 +4194,16 @@ mod tests {
     }
 
     #[test]
+    fn a_receipt_from_an_unknown_lid_finds_its_message() {
+        let mut store = ChatStore::default();
+        store.ingest(incoming("1@s.whatsapp.net", "a", 1, true), false);
+        let changed = store.apply_receipt("99@lid", &["a".into()], Delivery::Delivered, Some("99@lid"));
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].chat_id, "1@s.whatsapp.net");
+        assert!(store.apply_receipt("99@lid", &["zz".into()], Delivery::Read, None).is_empty());
+    }
+
+    #[test]
     fn history_raises_the_ticks_of_a_known_message() {
         let mut store = ChatStore::default();
         store.ingest(incoming("1@s.whatsapp.net", "a", 1, true), false);
@@ -3399,6 +4314,63 @@ mod tests {
     }
 
     #[test]
+    fn group_changes_read_as_signal_says_them() {
+        let mut store = ChatStore::default();
+        store.set_own_ids(["me-aci".to_string()]);
+        let group = "g.00ff";
+        let note = |id: &str, from_me: bool, kind: &str, who: Option<&str>, value: Option<&str>| {
+            let mut m = incoming(group, id, 1, from_me);
+            m.is_group = true;
+            m.sender = (!from_me).then(|| "ana-aci".to_string());
+            m.message.content = Content::group_note(GroupNote { kind: kind.into(), who: who.map(Into::into), value: value.map(Into::into) });
+            m
+        };
+        let line = |store: &mut ChatStore, m| store.ingest(m, false).and_then(|dto| dto.notice);
+        assert_eq!(line(&mut store, note("a", false, "added", Some("me-aci"), None)).as_deref(), Some("~Maya added you"));
+        assert_eq!(line(&mut store, note("b", true, "title", None, Some("Trip"))).as_deref(), Some("You changed the group name to “Trip”"));
+        assert_eq!(line(&mut store, note("c", false, "left", None, None)).as_deref(), Some("~Maya left the group"));
+        assert_eq!(line(&mut store, note("d", false, "edit_access", None, Some("admins"))).as_deref(), Some("~Maya changed who can edit group info to “Only admins”"));
+        assert!(line(&mut store, note("e", false, "something_new", None, None)).is_none(), "unknown changes say nothing");
+    }
+
+    #[test]
+    fn a_view_once_message_opens_once_and_stays_opened() {
+        let mut store = ChatStore::default();
+        let chat = "3f1c0e3a-0000-4000-8000-000000000001";
+        let photo = MediaRef {
+            mime: "image/jpeg".into(),
+            cdn: 3,
+            cdn_key: "k".into(),
+            key: "00".into(),
+            size: 10,
+            kind: "image".into(),
+            file_name: None,
+            width: 0,
+            height: 0,
+        };
+        let arrive = || {
+            let mut m = incoming(chat, "v", 1, false);
+            m.message.content = Content::media(MsgKind::Media, "View-once photo", None);
+            m.message.content.attachments = vec![photo.clone()];
+            m.message.content.view_once = Some(ViewOnce::Unopened);
+            m
+        };
+        let shown = store.ingest(arrive(), false).expect("kept");
+        assert!(!shown.has_media && shown.attachments.is_empty(), "no preview or gallery reaches the file");
+        let once = shown.view_once.expect("view-once");
+        assert!(once.state == ViewOnce::Unopened && once.attachment.is_some());
+        assert!(store.media(chat, "v", 0).is_some(), "it can be fetched to be looked at");
+        assert!(store.is_view_once(chat, "v"));
+        let (opened, files) = store.view_once_opened(chat, "v").expect("opened");
+        assert_eq!(files.len(), 1);
+        let once = opened.view_once.expect("still view-once");
+        assert!(once.state == ViewOnce::Viewed && once.attachment.is_none());
+        assert!(store.view_once_opened(chat, "v").is_none(), "only once");
+        store.ingest(arrive(), false);
+        assert!(store.media(chat, "v", 0).is_none(), "a replay doesn't bring the file back");
+    }
+
+    #[test]
     fn edits_change_the_text_once_and_only_from_the_sender() {
         let mut store = ChatStore::default();
         let chat = "1@s.whatsapp.net";
@@ -3442,6 +4414,51 @@ mod tests {
     }
 
     #[test]
+    fn disappearing_messages_count_down_from_reading_and_go() {
+        let mut store = ChatStore::default();
+        let id = "9d0652a3-dcc3-4d11-975f-74d61598733f";
+        let mut note = incoming(id, "t", 10, true);
+        note.message.content = Content::timer(60);
+        store.ingest(note, false);
+        assert_eq!(store.list_chats()[0].expire_secs, 60);
+        assert!(!store.set_timer(id, false, 0, 5), "an older timer doesn't undo a newer one");
+
+        let mut theirs = incoming(id, "a", 20, false);
+        theirs.message.expires_in = Some(60);
+        store.ingest(theirs, true);
+        let mut ours = incoming(id, "b", 30, true);
+        ours.message.expires_in = Some(60);
+        store.ingest(ours, false);
+        assert_eq!(store.next_expiry(), Some(30 + 60_000), "ours count from sending, theirs wait to be read");
+
+        store.mark_read(id);
+        let read_at = store.find_message(id, "a").unwrap().1.expires_at_ms.unwrap();
+        assert!(read_at > now_ms());
+        assert_eq!(store.sweep_expired(read_at - 1), vec![(id.to_string(), vec![30])]);
+        let (_, gone) = store.find_message(id, "b").unwrap();
+        assert!(gone.deleted == Some(Deletion::ForMe) && gone.content.text.is_none(), "wiped, kept as a tombstone");
+        assert_eq!(store.messages(id).len(), 2, "the timer line and theirs, still counting");
+        assert_eq!(timer_label(604_800), "1 week");
+        assert_eq!(timer_label(8 * 3600), "8 hours");
+        assert_eq!(timer_label(30), "30 seconds");
+    }
+
+    #[test]
+    fn writing_answers_a_message_request() {
+        let mut store = ChatStore::default();
+        let id = "9d0652a3-dcc3-4d11-975f-74d61598733f";
+        assert!(!store.has_chat(id));
+        store.ingest(incoming(id, "a", 1, false), true);
+        assert!(store.set_request(id, true));
+        assert!(store.list_chats()[0].request);
+        store.ingest(incoming(id, "b", 2, true), false);
+        assert!(!store.is_request(id), "our reply answers it");
+        assert!(!store.set_request("unknown", true), "only chats that exist");
+        store.set_blocklist([id.to_string()]);
+        assert!(store.is_blocked(id));
+    }
+
+    #[test]
     fn pins_count_and_archive_comes_back_unless_muted() {
         let mut store = ChatStore::default();
         for id in ["1@s.whatsapp.net", "2@s.whatsapp.net"] {
@@ -3467,20 +4484,41 @@ mod tests {
     }
 
     #[test]
+    fn a_reaction_newer_than_the_last_message_shows_in_the_list() {
+        let mut store = ChatStore::default();
+        store.set_own_ids(["me".to_string()]);
+        store.ingest(incoming("maya", "a", 1, true), true);
+        let preview = |store: &ChatStore| store.list_chats()[0].reaction_preview.clone();
+        // From history: not shown.
+        store.set_reaction("maya", "a", "maya", Some("👍"), None);
+        assert_eq!(preview(&store), None);
+        store.set_reaction("maya", "a", "maya", Some("❤️"), Some(5));
+        assert!(preview(&store).is_some_and(|p| p.starts_with("Reacted ❤️ to")), "{:?}", preview(&store));
+        // Taken back: the last message again.
+        store.set_reaction("maya", "a", "maya", None, Some(6));
+        assert_eq!(preview(&store), None);
+        store.set_reaction("maya", "a", "me", Some("😂"), Some(7));
+        assert!(preview(&store).is_some_and(|p| p.starts_with("You reacted 😂 to")));
+        // A newer message takes its place.
+        store.ingest(incoming("maya", "b", 8, false), true);
+        assert_eq!(preview(&store), None);
+    }
+
+    #[test]
     fn reactions_replace_and_clear() {
         let mut store = ChatStore::default();
         store.set_own_ids(["me".to_string()]);
         store.ingest(incoming("maya", "a", 1, false), true);
-        store.set_reaction("maya", "a", "maya", Some("👍"));
-        store.set_reaction("maya", "a", "me", Some("👍"));
-        let dto = store.set_reaction("maya", "a", "maya", Some("❤️")).unwrap();
+        store.set_reaction("maya", "a", "maya", Some("👍"), None);
+        store.set_reaction("maya", "a", "me", Some("👍"), None);
+        let dto = store.set_reaction("maya", "a", "maya", Some("❤️"), None).unwrap();
         assert_eq!(dto.reactions.len(), 2);
         assert!(dto.reactions[0].mine && dto.reactions[0].count == 1);
         assert_eq!(store.reaction_target("maya", "a").unwrap().mine.as_deref(), Some("👍"));
 
-        let dto = store.set_reaction("maya", "a", "me", None).unwrap();
+        let dto = store.set_reaction("maya", "a", "me", None, None).unwrap();
         assert_eq!(dto.reactions.len(), 1);
-        assert!(store.set_reaction("maya", "missing", "me", Some("👍")).is_none());
+        assert!(store.set_reaction("maya", "missing", "me", Some("👍"), None).is_none());
     }
 
     #[test]
@@ -3492,10 +4530,67 @@ mod tests {
         store.ingest(message, false);
         store.ingest(incoming("someone", "8", 8, true), false);
 
-        let changed = store.apply_receipt_anywhere(&["8".into()], Delivery::Read);
+        let changed = store.apply_receipt_anywhere(&["8".into()], Delivery::Read, None);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].chat_id, "someone");
         assert_eq!(store.list_chats().iter().find(|c| c.id == "g.ab").unwrap().name, "Crew");
+    }
+
+    #[test]
+    fn a_group_message_is_read_once_every_member_read_it() {
+        let mut store = ChatStore::default();
+        store.set_own_ids(vec!["me".to_string()]);
+        let member = |id: &str| GroupMember { id: id.into(), pn: None, lid: None, admin: false, super_admin: false };
+        let mut message = incoming("g.ab", "7", 7, true);
+        message.is_group = true;
+        store.ingest(message, false);
+        store.set_group_participants("g.ab", &[member("me"), member("ana"), member("rui")]);
+
+        let changed = store.apply_receipt_anywhere(&["7".into()], Delivery::Read, Some("ana"));
+        assert_eq!(changed[0].status, Some(Delivery::Delivered));
+        let changed = store.apply_receipt_anywhere(&["7".into()], Delivery::Read, Some("rui"));
+        assert_eq!(changed[0].status, Some(Delivery::Read));
+    }
+
+    #[test]
+    fn message_info_lists_who_got_and_read_it() {
+        let mut store = ChatStore::default();
+        store.set_own_ids(vec!["me".to_string()]);
+        let member = |id: &str| GroupMember { id: id.into(), pn: None, lid: None, admin: false, super_admin: false };
+        let mut message = incoming("g.ab", "7", 7, true);
+        message.is_group = true;
+        store.ingest(message, false);
+        store.set_group_participants("g.ab", &[member("me"), member("ana"), member("rui"), member("eva")]);
+
+        store.apply_receipt("g.ab", &["7".into()], Delivery::Delivered, Some("ana"));
+        store.apply_receipt("g.ab", &["7".into()], Delivery::Read, Some("ana"));
+        store.apply_receipt("g.ab", &["7".into()], Delivery::Read, Some("rui"));
+        // A receipt sent again keeps the first time.
+        let first = store.message_info("g.ab", "7").unwrap().recipients[0].read_ms;
+        store.apply_receipt("g.ab", &["7".into()], Delivery::Read, Some("ana"));
+
+        let info = store.message_info("g.ab", "7").unwrap();
+        let who: Vec<_> = info.recipients.iter().map(|r| (r.id.as_str(), r.delivered_ms.is_some(), r.read_ms.is_some())).collect();
+        assert_eq!(who, [("ana", true, true), ("rui", true, true), ("eva", false, false)]);
+        assert_eq!(info.recipients[0].read_ms, first);
+        assert_eq!(info.status, Some(Delivery::Delivered));
+    }
+
+    #[test]
+    fn listed_groups_get_their_name() {
+        let mut store = ChatStore::default();
+        let mut message = incoming("crew@g.us", "7", 7, true);
+        message.is_group = true;
+        store.ingest(message, false);
+        store.set_participants_synced();
+        assert!(store.participants_due());
+
+        assert!(store.name_listed_group("crew@g.us", " Crew "));
+        assert!(!store.name_listed_group("crew@g.us", "Crew"));
+        assert!(!store.name_listed_group("other@g.us", "Other"));
+        assert!(!store.participants_due());
+        assert_eq!(store.list_chats().iter().find(|c| c.id == "crew@g.us").unwrap().name, "Crew");
+        assert!(store.list_chats().iter().all(|c| c.id != "other@g.us"));
     }
 
     #[test]

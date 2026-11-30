@@ -6,10 +6,13 @@
 mod avatars;
 mod history;
 mod linking;
+mod stickers;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,13 +23,15 @@ use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{Content, ContentBody, DataMessage, GroupContextV2};
 use presage::libsignal_service::proto::{AttachmentPointer, BodyRange, EditMessage, Preview, body_range};
 use presage::libsignal_service::proto::attachment_pointer::AttachmentIdentifier;
+use presage::libsignal_service::proto::data_message::quote::QuotedAttachment;
 use presage::libsignal_service::proto::data_message::{Delete, Quote as QuoteProto, Reaction};
 use presage::libsignal_service::push_service::PushService;
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::libsignal_service::utils::parse_service_id_with_fallback;
 use presage::libsignal_service::prelude::{ProfileKey, Uuid};
-use presage::libsignal_service::proto::sync_message::{Content as SyncContent, Sent};
-use presage::libsignal_service::proto::{ReceiptMessage, SyncMessage, receipt_message, sync_message};
+use presage::libsignal_service::proto::sync_message::{Blocked, Content as SyncContent, MessageRequestResponse, Sent, message_request_response, request};
+use presage::libsignal_service::proto::{ReceiptMessage, SyncMessage, TypingMessage, receipt_message, sync_message, typing_message};
+use presage::libsignal_service::prelude::{GroupMasterKey, GroupSecretParams};
 use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::push_service::ServiceError;
 use presage::manager::Registered;
@@ -40,13 +45,14 @@ use tokio::sync::mpsc;
 
 type Signal = Manager<SqliteStore, Registered>;
 
-const DEVICE_NAME: &str = "Omega Zap";
 const USER_AGENT: &str = concat!("omega-zap-signal/", env!("CARGO_PKG_VERSION"));
 const GROUP_PREFIX: &str = "g.";
 const SEND_TIMEOUT: Duration = Duration::from_secs(45);
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(120);
 /// Uploading a file of up to 100 MB.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(540);
+/// Stickers are square, this many pixels a side.
+const STICKER_SIDE: u32 = 512;
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const KEY_SYNC_ATTEMPTS: u32 = 5;
@@ -54,6 +60,11 @@ const KEY_SYNC_ATTEMPTS: u32 = 5;
 const QR_TTL_SECS: u64 = 90;
 /// How long linking keeps replacing expired codes before it gives up.
 const LINK_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// What the phone lists this computer as, unless the app names it.
+fn device_name() -> String {
+    std::env::var("OMEGA_ZAP_DEVICE_NAME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "Omega Zap".into())
+}
 
 /// DataMessage flags that mark protocol traffic instead of a chat message.
 const FLAG_END_SESSION: u32 = 1;
@@ -68,6 +79,9 @@ const REPLAY_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Whether the account sends read receipts. Off until the phone's setting is
 /// known, so nobody is told by mistake.
 pub(crate) static READ_RECEIPTS: AtomicBool = AtomicBool::new(false);
+/// Whether the account shows and sends typing, as the phone's "Typing
+/// indicators" setting says. On, as in Signal, until the phone says otherwise.
+static TYPING_INDICATORS: AtomicBool = AtomicBool::new(true);
 
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -85,6 +99,9 @@ enum Command {
         /// Formatting over `text`, which comes without markers.
         #[serde(default)]
         ranges: Vec<SendRange>,
+        /// The chat's disappearing-message timer, in seconds; 0 is off.
+        #[serde(default)]
+        expire: u32,
     },
     /// Uploads the file at `path` and sends it. Answered with `uploaded`.
     SendFile {
@@ -100,6 +117,8 @@ enum Command {
         caption: Option<String>,
         quote: Option<SendQuote>,
         ts: u64,
+        #[serde(default)]
+        expire: u32,
     },
     /// Takes back one of our messages for everyone.
     Delete { id: u64, chat: String, target_ts: u64, ts: u64 },
@@ -128,12 +147,56 @@ enum Command {
     },
     /// Marks messages read on our other devices and, when the account sends
     /// read receipts, tells the people who wrote them.
-    Read { id: u64, messages: Vec<ReadRef>, ts: u64 },
+    /// `quiet` tells only our other devices: a message request or a blocked
+    /// person isn't told we read them.
+    Read {
+        id: u64,
+        messages: Vec<ReadRef>,
+        ts: u64,
+        #[serde(default)]
+        quiet: bool,
+    },
     /// Downloads an attachment and writes it, decrypted, to `path`.
     Media { id: u64, media: Media, path: PathBuf },
     /// Writes the picture of a chat, or our own, to `path` unless it is still
     /// the one the app `have`s. Answered with an `avatar` event.
     Avatar { id: u64, target: String, have: Option<String>, path: PathBuf },
+    /// Tells the chat we started or stopped typing.
+    Typing { id: u64, chat: String, active: bool, ts: u64 },
+    /// Blocks or unblocks a person (an ACI) or a group (a chat id), by
+    /// sending the phone the whole list as it now is.
+    Block { id: u64, target: String, blocked: bool, ts: u64 },
+    /// Answers a message request: `accept`, `delete`, `block` or
+    /// `block_and_delete`, as our other devices are told.
+    Respond { id: u64, chat: String, action: String, ts: u64 },
+    /// Tells our other devices a view-once message (who sent it, when) was
+    /// opened here, so it goes there too.
+    ViewOnceOpen { id: u64, sender: String, target_ts: u64, ts: u64 },
+    /// Sets a chat's disappearing-message timer, in seconds (0 turns it off).
+    Timer { id: u64, chat: String, secs: u32, ts: u64 },
+    /// Deletes stored messages of a chat that disappeared, named by when
+    /// they were sent.
+    Forget { id: u64, chat: String, timestamps: Vec<u64> },
+    /// Puts a pack of stickers on Signal's CDN and, with `install`, on our
+    /// other devices. Answered with `pack`.
+    UploadPack { id: u64, title: String, author: String, stickers: Vec<stickers::PackSticker>, install: bool, ts: u64 },
+    /// Installs a pack already on Signal on our other devices, or removes it.
+    InstallPack { id: u64, pack_id: String, pack_key: String, install: bool, ts: u64 },
+    /// Sends a sticker from a pack on Signal. Answered with `uploaded`.
+    SendSticker {
+        id: u64,
+        chat: String,
+        pack_id: String,
+        pack_key: String,
+        sticker_id: u32,
+        emoji: Option<String>,
+        path: PathBuf,
+        mime: String,
+        quote: Option<SendQuote>,
+        ts: u64,
+        #[serde(default)]
+        expire: u32,
+    },
 }
 
 /// Where an attachment lives, the key that decrypts it, and what it is.
@@ -206,7 +269,48 @@ async fn link_preview(manager: &mut Signal, preview: SendPreview, ts: u64) -> Pr
 struct SendQuote {
     ts: u64,
     author: String,
+    /// The quoted message's text, or its caption when it has files.
     text: String,
+    /// The quoted message's files, which Signal shows as "Photo", "Video"…
+    /// beside the caption.
+    #[serde(default)]
+    attachments: Vec<QuotedFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotedFile {
+    mime: String,
+    file_name: Option<String>,
+}
+
+impl SendQuote {
+    fn into_proto(self) -> QuoteProto {
+        QuoteProto {
+            id: Some(self.ts),
+            author_aci: Some(self.author),
+            text: Some(self.text).filter(|text| !text.is_empty()),
+            attachments: self
+                .attachments
+                .into_iter()
+                .map(|file| QuotedAttachment { content_type: Some(file.mime), file_name: file.file_name, thumbnail: None })
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// What a quote shows: the quoted text, or what the quoted message's files
+/// are ("Photo", "Photo: caption"), from their types and names.
+fn quote_text(text: Option<String>, files: &[(&str, Option<String>)]) -> String {
+    let kinds: Vec<_> = files.iter().map(|(mime, name)| (attachment_kind(mime, false, false), name.clone())).collect();
+    match summarize(text, &kinds) {
+        Some(("voice", _, _)) => "Voice message".into(),
+        Some((_, Some(text), Some(label))) => format!("{label}: {text}"),
+        Some((_, None, Some(label))) => label,
+        Some((_, Some(text), None)) => text,
+        _ => "Message".into(),
+    }
 }
 
 /// A message as read receipts name it: who wrote it and when.
@@ -236,7 +340,18 @@ enum Event {
     Me { id: String, phone: String, name: Option<String> },
     /// `saved` names come from the phone's contact list, the others from profiles.
     Contact { id: String, name: String, saved: bool },
-    Group { id: String, name: String },
+    /// `members` are ACIs.
+    /// A group as it stands now, sent again whenever its revision moves.
+    /// The imported history names groups only, without `details`.
+    Group {
+        id: String,
+        name: String,
+        members: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<GroupDetails>,
+    },
+    /// What someone changed in a group, each change a line in the chat.
+    GroupChange { chat: String, editor: Option<String>, ts: u64, changes: Vec<GroupNote>, history: bool },
     Message {
         chat: String,
         is_group: bool,
@@ -254,7 +369,19 @@ enum Event {
         history: bool,
         /// How far one of our own messages got, when the history says.
         delivery: Option<&'static str>,
+        /// Seconds it lasts once seen (sent, for ours), in a chat with
+        /// disappearing messages.
+        expires_in: Option<u32>,
+        /// When its countdown started, when the history says.
+        expire_start: Option<u64>,
+        /// Its photo or video can be opened once, then it goes.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        view_once: bool,
     },
+    /// The disappearing-message timer of a chat, in seconds (0 is off).
+    /// `note` is a change someone made, shown in the conversation; without it,
+    /// it only says what the timer is.
+    Timer { chat: String, is_group: bool, sender: String, from_me: bool, ts: u64, secs: u32, note: bool, history: bool },
     /// Someone took back a message they sent.
     Delete { chat: String, sender: String, target_ts: u64, history: bool },
     /// Someone changed what a message they sent says. `target_ts` names the
@@ -272,15 +399,33 @@ enum Event {
     /// Progress of the history import: `waiting` for the phone's upload,
     /// `importing`, `done` or `failed`.
     History { state: &'static str, percent: Option<u32>, error: Option<String> },
-    Receipt { ids: Vec<String>, delivery: &'static str },
+    /// `sender` is who got or read them, so a group's are counted per person.
+    Receipt { ids: Vec<String>, delivery: &'static str, sender: String },
     /// Messages that were read on another of our devices.
     Read { messages: Vec<ReadRef> },
+    /// Someone started or stopped typing. Signal's apps forget a start after
+    /// 15 seconds unless it is said again.
+    Typing { chat: String, is_group: bool, sender: String, active: bool },
+    /// Who the account blocks, as the phone listed them: people by ACI and
+    /// the groups this computer knows, by chat id.
+    Blocked { ids: Vec<String>, groups: Vec<String> },
+    /// A view-once message, named by who sent it and when, was opened on
+    /// another of our devices.
+    ViewOnceOpened { sender: String, ts: u64 },
+    /// A message request was answered on another device: `accept`, `delete`,
+    /// `block`, `block_and_delete` or `spam`.
+    Responded { chat: String, action: &'static str },
     /// Someone's profile key arrived, so their picture can be fetched now.
     ProfileKey { id: String },
+    /// A phone-number identity (PNI) and an account (ACI) are the same
+    /// person: a chat started by number is filed under the PNI until then.
+    Alias { pni: String, aci: String },
     /// The answer to an `avatar` command: the id of the current picture.
     Avatar { id: u64, picture: Option<String>, error: Option<String> },
     /// The answer to `send_file`: where the file now is.
     Uploaded { id: u64, media: Option<Media>, error: Option<String> },
+    /// The answer to `upload_pack`: the new pack's id and key, hex.
+    Pack { id: u64, pack_id: Option<String>, pack_key: Option<String>, error: Option<String> },
     /// The answer to any other command that carried this `id`.
     Done { id: u64, error: Option<String> },
 }
@@ -296,6 +441,11 @@ fn emit(event: Event) {
 
 fn state(state: &'static str, error: Option<String>) {
     emit(Event::State { state, error });
+}
+
+/// The id a group goes by in typing messages, derived from its master key.
+fn group_id(key: [u8; 32]) -> [u8; 32] {
+    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key)).get_group_identifier()
 }
 
 fn chat_id(thread: &Thread) -> String {
@@ -325,6 +475,35 @@ fn thread_of(content: &Content) -> Option<Thread> {
     Some(Thread::Contact(id))
 }
 
+/// What a group is besides its name and members.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupDetails {
+    admins: Vec<String>,
+    description: Option<String>,
+    /// Invited and not joined yet (ACIs, or PNIs for a phone number).
+    invited: Vec<String>,
+    /// Asked to join through the link, waiting for an admin.
+    requesting: Vec<String>,
+    /// Only admins can change the name, picture, description and timer.
+    locked: bool,
+    /// Only admins can add people.
+    add_locked: bool,
+    /// The disappearing-message timer, in seconds; 0 is off.
+    timer: u32,
+}
+
+/// One change to a group: what it was (`added`, `title`, …), who it was
+/// done to, when that isn't whoever made it, and what it became.
+#[derive(Serialize)]
+struct GroupNote {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    who: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+}
+
 /// A look over part of a message's text, as Signal sends it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Look {
@@ -332,14 +511,17 @@ pub(crate) enum Look {
     Italic,
     Strike,
     Mono,
+    /// Hidden until tapped; the app writes it as `||text||`.
+    Spoiler,
 }
 
 impl Look {
-    /// From the number the protocol gives each style; spoilers have no marker.
+    /// From the number the protocol gives each style.
     pub(crate) fn from_style(style: i32) -> Option<Look> {
         match style {
             1 => Some(Look::Bold),
             2 => Some(Look::Italic),
+            3 => Some(Look::Spoiler),
             4 => Some(Look::Strike),
             5 => Some(Look::Mono),
             _ => None,
@@ -428,6 +610,7 @@ pub(crate) fn with_markers(text: &str, looks: &[(u32, u32, Look)]) -> String {
                 Look::Bold => "*",
                 Look::Italic => "_",
                 Look::Strike => "~",
+                Look::Spoiler => "||",
                 Look::Mono if chars[from..to].contains(&'\n') => "```",
                 Look::Mono => "`",
             };
@@ -456,18 +639,30 @@ pub(crate) fn with_markers(text: &str, looks: &[(u32, u32, Look)]) -> String {
 struct SendRange {
     start: u32,
     length: u32,
+    #[serde(default)]
     style: String,
+    /// The ACI of whoever the range (a U+FFFC) mentions, instead of a style.
+    #[serde(default)]
+    mention: Option<String>,
 }
 
 fn body_ranges(ranges: Vec<SendRange>) -> Vec<BodyRange> {
     ranges
         .into_iter()
         .filter_map(|range| {
+            if let Some(aci) = range.mention {
+                return Some(BodyRange {
+                    start: Some(range.start),
+                    length: Some(range.length),
+                    associated_value: Some(body_range::AssociatedValue::MentionAci(aci)),
+                });
+            }
             let style = match range.style.as_str() {
                 "bold" => body_range::Style::Bold,
                 "italic" => body_range::Style::Italic,
                 "strikethrough" => body_range::Style::Strikethrough,
                 "monospace" => body_range::Style::Monospace,
+                "spoiler" => body_range::Style::Spoiler,
                 _ => return None,
             };
             Some(BodyRange {
@@ -613,9 +808,17 @@ struct Receiver {
     /// Replaying stored messages: what they report was already seen.
     history: bool,
     named: HashSet<Uuid>,
-    groups: HashSet<[u8; 32]>,
+    /// Groups told to the app, at the revision they were told at.
+    groups: HashMap<[u8; 32], u32>,
+    /// Group master keys by the group id typing messages name groups with.
+    group_ids: HashMap<[u8; 32], [u8; 32]>,
+    /// The blocked list as the phone last sent it, kept whole (groups this
+    /// computer doesn't know included) so a change from here keeps the rest.
+    blocklist: Rc<RefCell<Option<Blocked>>>,
     /// Senders whose profile key was looked at in this session.
     keyed: HashSet<Uuid>,
+    /// PNIs already reported as belonging to an account.
+    aliased: HashSet<Uuid>,
 }
 
 impl Receiver {
@@ -631,11 +834,130 @@ impl Receiver {
         let Ok(groups) = self.manager.store().groups().await else { return };
         let mut keys = Vec::new();
         for (key, group) in groups.flatten() {
-            self.groups.insert(key);
             keys.extend(group.members.iter().map(|m| (Uuid::from(m.aci), m.profile_key)));
-            emit(Event::Group { id: chat_id(&Thread::Group(key)), name: group.title });
+            self.tell_group(key, group);
         }
         self.fill_keys(keys).await;
+    }
+
+    /// Tells the app how a group stands.
+    fn tell_group(&mut self, key: [u8; 32], group: presage::model::groups::Group) {
+        use presage::libsignal_service::groups_v2::{AccessRequired, Role};
+        self.groups.insert(key, group.revision);
+        self.group_ids.insert(group_id(key), key);
+        let admins_only = |access: Option<AccessRequired>| access == Some(AccessRequired::Administrator);
+        let access = group.access_control.as_ref();
+        let details = GroupDetails {
+            admins: group.members.iter().filter(|m| m.role == Role::Administrator).map(|m| Uuid::from(m.aci).to_string()).collect(),
+            description: group.description.clone().filter(|d| !d.trim().is_empty()),
+            invited: group.pending_members.iter().map(|m| m.uuid.to_string()).collect(),
+            requesting: group.requesting_members.iter().map(|m| Uuid::from(m.aci).to_string()).collect(),
+            locked: admins_only(access.map(|a| a.attributes)),
+            add_locked: admins_only(access.map(|a| a.members)),
+            timer: group.disappearing_messages_timer.as_ref().map_or(0, |t| t.duration),
+        };
+        emit(Event::Group {
+            id: chat_id(&Thread::Group(key)),
+            members: group.members.iter().map(|m| Uuid::from(m.aci).to_string()).collect(),
+            details: Some(details),
+            name: group.title,
+        });
+    }
+
+    /// Tells the app a group again when a message names a newer revision
+    /// than it was told, which presage has fetched by now.
+    async fn refresh_group(&mut self, key: [u8; 32], revision: u32) {
+        if self.groups.get(&key).is_some_and(|told| *told >= revision) {
+            return;
+        }
+        if let Ok(Some(group)) = self.manager.store().group(key).await
+            && group.revision >= revision
+        {
+            self.tell_group(key, group);
+        }
+    }
+
+    /// The changes a group update carries, as lines for the chat. A timer
+    /// change goes as the timer line one-to-one chats get.
+    fn group_change(&self, key: [u8; 32], bytes: &[u8], ts: u64) {
+        use presage::libsignal_service::groups_v2::{AccessRequired, GroupChange, GroupOperations, Role};
+        use presage::libsignal_service::prelude::ProtobufMessage;
+        let Ok(proto) = presage::libsignal_service::proto::GroupChange::decode(bytes) else { return };
+        let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key)));
+        let Ok(decoded) = operations.decrypt_group_change(proto) else { return };
+        let chat = chat_id(&Thread::Group(key));
+        let editor = Uuid::from(decoded.editor);
+        let by = |id: Uuid| if id == editor { None } else { Some(id.to_string()) };
+        let access = |a: AccessRequired| match a {
+            AccessRequired::Administrator => "admins",
+            AccessRequired::Unsatisfiable => "off",
+            _ => "members",
+        };
+        let note = |kind: &'static str, who: Option<String>, value: Option<String>| GroupNote { kind, who, value };
+        let mut notes = Vec::new();
+        for change in decoded.changes {
+            notes.push(match change {
+                GroupChange::NewMember(m) => match by(m.aci.into()) {
+                    None => note("joined", None, None),
+                    who => note("added", who, None),
+                },
+                GroupChange::DeleteMember(aci) => match by(aci.into()) {
+                    None => note("left", None, None),
+                    who => note("removed", who, None),
+                },
+                GroupChange::ModifyMemberRole { aci, role } => {
+                    note(if role == Role::Administrator { "promoted" } else { "demoted" }, Some(Uuid::from(aci).to_string()), None)
+                }
+                GroupChange::NewPendingMember(m) => note("invited", Some(m.address.raw_uuid().to_string()), None),
+                GroupChange::DeletePendingMember(id) => match by(id.raw_uuid()) {
+                    None => note("declined", None, None),
+                    who => note("uninvited", who, None),
+                },
+                GroupChange::PromotePendingMember { address, .. } => note("accepted", by(address.raw_uuid()), None),
+                GroupChange::Title(title) => note("title", None, Some(title)),
+                GroupChange::Avatar(avatar) => note("avatar", None, Some(if avatar.is_empty() { "removed" } else { "changed" }.into())),
+                GroupChange::Description(text) => note("description", None, text.filter(|t| !t.trim().is_empty())),
+                GroupChange::Timer(timer) => {
+                    emit(Event::Timer {
+                        chat: chat.clone(),
+                        is_group: true,
+                        sender: editor.to_string(),
+                        from_me: editor == self.me,
+                        ts,
+                        secs: timer.map_or(0, |t| t.duration),
+                        note: true,
+                        history: self.history,
+                    });
+                    continue;
+                }
+                GroupChange::AttributeAccess(a) => note("edit_access", None, Some(access(a).into())),
+                GroupChange::MemberAccess(a) => note("add_access", None, Some(access(a).into())),
+                GroupChange::InviteLinkAccess(a) => note(
+                    "link",
+                    None,
+                    Some(
+                        match a {
+                            AccessRequired::Any => "on",
+                            AccessRequired::Administrator => "approval",
+                            _ => "off",
+                        }
+                        .into(),
+                    ),
+                ),
+                GroupChange::NewRequestingMember(m) => note("requested", Some(Uuid::from(m.aci).to_string()), None),
+                GroupChange::DeleteRequestingMember(aci) => match by(aci.into()) {
+                    None => note("request_cancelled", None, None),
+                    who => note("request_denied", who, None),
+                },
+                GroupChange::PromoteRequestingMember { aci, .. } => note("approved", Some(Uuid::from(aci).to_string()), None),
+                GroupChange::AnnouncementOnly(on) => note("announcements", None, Some(if on { "on" } else { "off" }.into())),
+                GroupChange::TerminateGroup => note("ended", None, None),
+                _ => continue,
+            });
+        }
+        if !notes.is_empty() {
+            emit(Event::GroupChange { chat, editor: Some(editor.to_string()), ts, changes: notes, history: self.history });
+        }
     }
 
     /// Keeps the profile keys a group lists for its members, for the people
@@ -667,13 +989,12 @@ impl Receiver {
     }
 
     async fn announce_group(&mut self, key: [u8; 32]) {
-        if self.groups.contains(&key) {
+        if self.groups.contains_key(&key) {
             return;
         }
         if let Ok(Some(group)) = self.manager.store().group(key).await {
-            self.groups.insert(key);
             let keys = group.members.iter().map(|m| (Uuid::from(m.aci), m.profile_key)).collect();
-            emit(Event::Group { id: chat_id(&Thread::Group(key)), name: group.title });
+            self.tell_group(key, group);
             self.fill_keys(keys).await;
         }
     }
@@ -715,6 +1036,12 @@ impl Receiver {
     }
 
     async fn data_message(&mut self, thread: &Thread, sender: ServiceId, from_me: bool, ts: u64, message: &DataMessage) {
+        if let (Thread::Group(key), Some(context)) = (thread, &message.group_v2) {
+            if let Some(change) = &context.group_change {
+                self.group_change(*key, change, ts);
+            }
+            self.refresh_group(*key, context.revision.unwrap_or(0)).await;
+        }
         if let Some(reaction) = &message.reaction {
             let (Some(target_author), Some(target_ts), Some(emoji)) = (
                 aci(&reaction.target_author_aci, &reaction.target_author_aci_binary),
@@ -741,6 +1068,18 @@ impl Receiver {
                 history: self.history,
             });
         }
+        if message.flags.unwrap_or(0) & FLAG_EXPIRATION_TIMER_UPDATE != 0 {
+            return emit(Event::Timer {
+                chat: chat_id(thread),
+                is_group: matches!(thread, Thread::Group(_)),
+                sender: sender.raw_uuid().to_string(),
+                from_me,
+                ts,
+                secs: message.expire_timer.unwrap_or(0),
+                note: true,
+                history: self.history,
+            });
+        }
         let Some((kind, text, media_label)) = describe(message) else { return };
         let text = text.map(|text| with_mentions(&with_markers(&text, &looks(&message.body_ranges)), &mentions(&message.body_ranges)));
         if let Thread::Group(key) = thread {
@@ -753,7 +1092,10 @@ impl Receiver {
         let quote = message.quote.as_ref().map(|q| Quote {
             author: aci(&q.author_aci, &q.author_aci_binary),
             ts: q.id,
-            text: non_empty(&q.text).unwrap_or_else(|| "Message".into()),
+            text: quote_text(
+                non_empty(&q.text),
+                &q.attachments.iter().map(|a| (a.content_type.as_deref().unwrap_or(""), a.file_name.clone())).collect::<Vec<_>>(),
+            ),
         });
         emit(Event::Message {
             chat: chat_id(thread),
@@ -768,6 +1110,9 @@ impl Receiver {
             attachments: pointers(message).into_iter().filter_map(|(a, kind)| media_of(a, kind)).collect(),
             history: self.history,
             delivery: None,
+            expires_in: message.expire_timer.filter(|secs| *secs > 0),
+            expire_start: None,
+            view_once: message.is_view_once == Some(true),
         });
         // After the message, so the chat it belongs to exists by then.
         if !from_me && !self.history {
@@ -800,10 +1145,45 @@ impl Receiver {
     /// What our other devices report: the read receipt setting, and what was
     /// read there.
     fn synced(&self, sync: &SyncMessage) {
-        if let Some(SyncContent::Configuration(configuration)) = &sync.content
-            && let Some(on) = configuration.read_receipts
+        if let Some(SyncContent::Configuration(configuration)) = &sync.content {
+            if let Some(on) = configuration.read_receipts {
+                READ_RECEIPTS.store(on, Ordering::Relaxed);
+            }
+            if let Some(on) = configuration.typing_indicators {
+                TYPING_INDICATORS.store(on, Ordering::Relaxed);
+            }
+        }
+        if let Some(SyncContent::ViewOnceOpen(open)) = &sync.content
+            && let (Some(sender), Some(ts)) = (aci(&open.sender_aci, &open.sender_aci_binary), open.timestamp)
         {
-            READ_RECEIPTS.store(on, Ordering::Relaxed);
+            emit(Event::ViewOnceOpened { sender, ts });
+        }
+        if let Some(SyncContent::Blocked(blocked)) = &sync.content {
+            let mut ids: Vec<String> = blocked.acis.clone();
+            ids.extend(blocked.acis_binary.iter().filter_map(|b| Some(Uuid::from_slice(b).ok()?.to_string())));
+            let groups = blocked
+                .group_ids
+                .iter()
+                .filter_map(|id| <[u8; 32]>::try_from(id.as_slice()).ok())
+                .filter_map(|id| self.group_ids.get(&id))
+                .map(|key| chat_id(&Thread::Group(*key)))
+                .collect();
+            *self.blocklist.borrow_mut() = Some(blocked.clone());
+            emit(Event::Blocked { ids, groups });
+        }
+        if let Some(SyncContent::MessageRequestResponse(response)) = &sync.content
+            && let Some(chat) = self.request_chat(response)
+        {
+            use message_request_response::Type;
+            let action = match response.r#type() {
+                Type::Accept => "accept",
+                Type::Delete => "delete",
+                Type::Block => "block",
+                Type::BlockAndDelete => "block_and_delete",
+                Type::Spam | Type::BlockAndSpam => "spam",
+                Type::Unknown => return,
+            };
+            emit(Event::Responded { chat, action });
         }
         let messages: Vec<ReadRef> = sync
             .read
@@ -820,10 +1200,49 @@ impl Receiver {
         }
     }
 
+    /// The chat a message request answer is about.
+    fn request_chat(&self, response: &MessageRequestResponse) -> Option<String> {
+        if let Some(id) = response.group_id.as_deref() {
+            let key = self.group_ids.get(&<[u8; 32]>::try_from(id).ok()?)?;
+            return Some(chat_id(&Thread::Group(*key)));
+        }
+        aci(&response.thread_aci, &response.thread_aci_binary)
+    }
+
+    /// Someone typing, in a chat with them or in a group, which typing
+    /// messages name by its id rather than its key.
+    fn typing(&self, sender: ServiceId, typing: &TypingMessage) {
+        let uuid = sender.raw_uuid();
+        if self.history || uuid == self.me || !TYPING_INDICATORS.load(Ordering::Relaxed) {
+            return;
+        }
+        let thread = match typing.group_id.as_deref() {
+            Some(id) => match <[u8; 32]>::try_from(id).ok().and_then(|id| self.group_ids.get(&id)) {
+                Some(key) => Thread::Group(*key),
+                None => return,
+            },
+            None => Thread::Contact(sender),
+        };
+        let active = typing.action() == typing_message::Action::Started;
+        let is_group = matches!(thread, Thread::Group(_));
+        emit(Event::Typing { chat: chat_id(&thread), is_group, sender: uuid.to_string(), active });
+    }
+
     /// `stored_in` is the chat presage filed a stored message under.
     async fn content(&mut self, content: &Content, stored_in: Option<&Thread>) {
+        // Someone who answers a chat we started by phone number proves their
+        // number and account are one, so both chats can become one.
+        if let (Some(pni), ServiceId::Aci(_)) = (content.metadata.pni_verified, content.metadata.sender) {
+            let pni = Uuid::from(pni);
+            if self.aliased.insert(pni) {
+                emit(Event::Alias { pni: pni.to_string(), aci: content.metadata.sender.raw_uuid().to_string() });
+            }
+        }
         if let ContentBody::SynchronizeMessage(sync) = &content.body {
             self.synced(sync);
+        }
+        if let ContentBody::TypingMessage(typing) = &content.body {
+            return self.typing(content.metadata.sender, typing);
         }
         // A message we sent from here is stored as our own data message, which
         // names no recipient: only the chat it was filed under says who.
@@ -862,6 +1281,7 @@ impl Receiver {
                 emit(Event::Receipt {
                     ids: timestamp.iter().map(u64::to_string).collect(),
                     delivery,
+                    sender: content.metadata.sender.raw_uuid().to_string(),
                 });
             }
             _ => {}
@@ -924,6 +1344,12 @@ impl Receiver {
                     if !caught_up {
                         caught_up = true;
                         self.announce_me().await;
+                        // presage asks for neither; the phone answers both.
+                        for kind in [request::Type::Blocked, request::Type::Configuration] {
+                            if let Err(e) = request_sync(&mut self.manager, self.me, kind).await {
+                                eprintln!("signal: could not ask the phone for {kind:?}: {e}");
+                            }
+                        }
                     }
                     if !asked_for_contacts {
                         asked_for_contacts = true;
@@ -942,8 +1368,38 @@ impl Receiver {
     }
 }
 
-async fn send(manager: &mut Signal, chat: &str, message: DataMessage, ts: u64) -> Result<(), String> {
+async fn send(manager: &mut Signal, chat: &str, mut message: DataMessage, ts: u64) -> Result<(), String> {
+    keep_timer(manager, chat, &mut message).await;
     send_as(manager, chat, message, ts, ContentBody::DataMessage).await
+}
+
+/// Each chat's disappearing-message timer as the app last said it, in seconds.
+static TIMERS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u32>>> = std::sync::LazyLock::new(Default::default);
+
+fn know_timer(chat: &str, secs: u32) {
+    TIMERS.lock().unwrap_or_else(|e| e.into_inner()).insert(chat.to_string(), secs);
+}
+
+/// Gives a message the chat's timer when presage doesn't know it. presage
+/// keeps a timer only for a chat with someone in its contacts, so Note to
+/// Self and people it hasn't stored yet would get messages that never go.
+/// A timer it does know it puts in itself, and giving it one counts its
+/// version up, so it is left to it then.
+async fn keep_timer(manager: &Signal, chat: &str, message: &mut DataMessage) {
+    let content = message.body.is_some() || !message.attachments.is_empty() || message.sticker.is_some();
+    if !content || message.flags.is_some() || message.expire_timer.is_some() {
+        return;
+    }
+    let Some(secs) = TIMERS.lock().unwrap_or_else(|e| e.into_inner()).get(chat).copied().filter(|s| *s > 0) else {
+        return;
+    };
+    let Some(thread) = thread_named(chat) else {
+        return;
+    };
+    let known = manager.store().expire_timer(&thread).await.ok().flatten().map(|(timer, _)| timer);
+    if known != Some(secs) {
+        message.expire_timer = Some(secs);
+    }
 }
 
 /// Sends `message` wrapped by `wrap`, as an edit wraps the message it
@@ -979,6 +1435,147 @@ async fn send_as(
     tokio::time::timeout(SEND_TIMEOUT, sending)
         .await
         .map_err(|_| "Signal did not answer in time.".to_string())?
+}
+
+/// Tells a chat we started or stopped typing, unless the phone turned typing
+/// indicators off. In a group the message names the group by its id and goes
+/// to each member.
+async fn send_typing(manager: &mut Signal, chat: &str, active: bool, ts: u64) -> Result<(), String> {
+    if !TYPING_INDICATORS.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let action = if active { typing_message::Action::Started } else { typing_message::Action::Stopped };
+    let mut typing = TypingMessage { timestamp: Some(ts), action: Some(action as i32), group_id: None };
+    let sending = async {
+        if let Some(key) = chat.strip_prefix(GROUP_PREFIX) {
+            let key: [u8; 32] = hex::decode(key)
+                .ok()
+                .and_then(|k| k.try_into().ok())
+                .ok_or("Unknown group.")?;
+            typing.group_id = Some(group_id(key).to_vec());
+            manager.send_message_to_group(&key, typing, ts).await.map_err(|e| e.to_string())
+        } else {
+            let uuid: Uuid = chat.parse().map_err(|_| "Unknown chat.")?;
+            manager.send_message(ServiceId::Aci(uuid.into()), typing, ts).await.map_err(|e| e.to_string())
+        }
+    };
+    tokio::time::timeout(SEND_TIMEOUT, sending)
+        .await
+        .map_err(|_| "Signal did not answer in time.".to_string())?
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Sends our other devices a sync message, within the send timeout.
+async fn sync_to_self(manager: &mut Signal, me: Uuid, sync: SyncMessage, ts: u64) -> Result<(), String> {
+    let sending = manager.send_message(ServiceId::Aci(me.into()), sync, ts);
+    tokio::time::timeout(SEND_TIMEOUT, sending)
+        .await
+        .map_err(|_| "Signal did not answer in time.".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// Asks the phone to send something it keeps, such as the blocked list.
+async fn request_sync(manager: &mut Signal, me: Uuid, kind: request::Type) -> Result<(), String> {
+    let sync = SyncMessage {
+        content: Some(SyncContent::Request(sync_message::Request { r#type: Some(kind as i32) })),
+        ..SyncMessage::with_padding(&mut rand::rng())
+    };
+    sync_to_self(manager, me, sync, now_ms()).await
+}
+
+/// The thread presage files a chat's messages under.
+fn thread_named(chat: &str) -> Option<Thread> {
+    match chat.strip_prefix(GROUP_PREFIX) {
+        Some(key) => Some(Thread::Group(hex::decode(key).ok()?.try_into().ok()?)),
+        None => Some(Thread::Contact(ServiceId::Aci(chat.parse::<Uuid>().ok()?.into()))),
+    }
+}
+
+/// The group id the protocol names a group chat with.
+fn group_id_of(chat: &str) -> Option<[u8; 32]> {
+    let key: [u8; 32] = hex::decode(chat.strip_prefix(GROUP_PREFIX)?).ok()?.try_into().ok()?;
+    Some(group_id(key))
+}
+
+/// Blocks or unblocks someone, or a group, by sending the phone the whole
+/// list. Without the phone's list first, sending ours would undo what it has.
+async fn block(
+    manager: &mut Signal,
+    me: Uuid,
+    blocklist: &RefCell<Option<Blocked>>,
+    target: &str,
+    blocked: bool,
+    ts: u64,
+) -> Result<(), String> {
+    let mut list = blocklist
+        .borrow()
+        .clone()
+        .ok_or("Signal hasn't sent your blocked list yet. Try again in a moment.")?;
+    if let Some(id) = group_id_of(target) {
+        list.group_ids.retain(|known| known.as_slice() != id);
+        if blocked {
+            list.group_ids.push(id.to_vec());
+        }
+    } else {
+        let uuid: Uuid = target.parse().map_err(|_| "Unknown chat.")?;
+        list.acis.retain(|known| known.parse::<Uuid>().ok() != Some(uuid));
+        list.acis_binary.retain(|known| Uuid::from_slice(known).ok() != Some(uuid));
+        if blocked {
+            list.acis.push(uuid.to_string());
+            list.acis_binary.push(uuid.as_bytes().to_vec());
+        }
+    }
+    let sync = SyncMessage { content: Some(SyncContent::Blocked(list.clone())), ..SyncMessage::with_padding(&mut rand::rng()) };
+    sync_to_self(manager, me, sync, ts).await?;
+    *blocklist.borrow_mut() = Some(list);
+    Ok(())
+}
+
+/// Tells our other devices that a view-once message was opened here.
+async fn view_once_open(manager: &mut Signal, me: Uuid, author: &str, target_ts: u64, ts: u64) -> Result<(), String> {
+    let uuid: Uuid = author.parse().map_err(|_| "Unknown sender.")?;
+    let open = sync_message::ViewOnceOpen {
+        sender_aci: Some(uuid.to_string()),
+        sender_aci_binary: Some(uuid.as_bytes().to_vec()),
+        timestamp: Some(target_ts),
+    };
+    let sync = SyncMessage { content: Some(SyncContent::ViewOnceOpen(open)), ..SyncMessage::with_padding(&mut rand::rng()) };
+    sync_to_self(manager, me, sync, ts).await
+}
+
+/// Answers a message request on our other devices. Accepting also gives the
+/// person our profile key, so they see our name and picture, as Signal does.
+async fn respond(manager: &mut Signal, me: Uuid, chat: &str, action: &str, ts: u64) -> Result<(), String> {
+    use message_request_response::Type;
+    let kind = match action {
+        "accept" => Type::Accept,
+        "delete" => Type::Delete,
+        "block" => Type::Block,
+        "block_and_delete" => Type::BlockAndDelete,
+        _ => return Err(format!("Unknown answer: {action}")),
+    };
+    let mut response = MessageRequestResponse { r#type: Some(kind as i32), ..Default::default() };
+    if let Some(id) = group_id_of(chat) {
+        response.group_id = Some(id.to_vec());
+    } else {
+        let uuid: Uuid = chat.parse().map_err(|_| "Unknown chat.")?;
+        response.thread_aci = Some(uuid.to_string());
+        response.thread_aci_binary = Some(uuid.as_bytes().to_vec());
+    }
+    let sync = SyncMessage { content: Some(SyncContent::MessageRequestResponse(response)), ..SyncMessage::with_padding(&mut rand::rng()) };
+    sync_to_self(manager, me, sync, ts).await?;
+    if kind == Type::Accept {
+        // presage puts our profile key in every data message it sends.
+        let message = DataMessage { flags: Some(FLAG_PROFILE_KEY_UPDATE), ..Default::default() };
+        send(manager, chat, message, ts + 1).await?;
+    }
+    Ok(())
 }
 
 /// A file the app asked to send.
@@ -1020,12 +1617,7 @@ async fn send_file(manager: &mut Signal, chat: &str, file: OutgoingFile, ts: u64
         .ok_or("Nothing was uploaded.")?
         .map_err(|e| e.to_string())?;
     let media = media_of(&pointer, kind).ok_or("The upload came back without a reference.")?;
-    let quote = file.quote.map(|q| QuoteProto {
-        id: Some(q.ts),
-        author_aci: Some(q.author),
-        text: Some(q.text),
-        ..Default::default()
-    });
+    let quote = file.quote.map(SendQuote::into_proto);
     let message = DataMessage {
         body: file.caption,
         attachments: vec![pointer],
@@ -1036,7 +1628,7 @@ async fn send_file(manager: &mut Signal, chat: &str, file: OutgoingFile, ts: u64
     Ok(media)
 }
 
-async fn mark_read(manager: &mut Signal, me: Uuid, messages: Vec<ReadRef>, ts: u64) -> Result<(), String> {
+async fn mark_read(manager: &mut Signal, me: Uuid, messages: Vec<ReadRef>, ts: u64, quiet: bool) -> Result<(), String> {
     let sending = async {
         let sync = SyncMessage {
             read: messages
@@ -1053,7 +1645,7 @@ async fn mark_read(manager: &mut Signal, me: Uuid, messages: Vec<ReadRef>, ts: u
             .send_message(ServiceId::Aci(me.into()), sync, ts)
             .await
             .map_err(|e| e.to_string())?;
-        if !READ_RECEIPTS.load(Ordering::Relaxed) {
+        if quiet || !READ_RECEIPTS.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mut by_sender: HashMap<Uuid, Vec<u64>> = HashMap::new();
@@ -1128,13 +1720,17 @@ async fn session(
             }
         });
     }
+    let blocklist = Rc::new(RefCell::new(None));
     let receiver = Receiver {
         manager: manager.clone(),
         me,
         history: false,
         named: HashSet::new(),
-        groups: HashSet::new(),
+        groups: HashMap::new(),
+        group_ids: HashMap::new(),
+        blocklist: blocklist.clone(),
         keyed: HashSet::new(),
+        aliased: HashSet::new(),
     };
     let mut receiving = tokio::task::spawn_local(receiver.run());
     let mut sender = manager;
@@ -1143,13 +1739,9 @@ async fn session(
         tokio::select! {
             ended = &mut receiving => return ended.unwrap_or(Ok(())),
             command = commands.recv() => match command {
-                Some(Command::Send { id, chat, text, ts, quote, preview, ranges }) => {
-                    let quote = quote.map(|q| QuoteProto {
-                        id: Some(q.ts),
-                        author_aci: Some(q.author),
-                        text: Some(q.text),
-                        ..Default::default()
-                    });
+                Some(Command::Send { id, chat, text, ts, quote, preview, ranges, expire }) => {
+                    know_timer(&chat, expire);
+                    let quote = quote.map(SendQuote::into_proto);
                     let preview = match preview {
                         Some(preview) => vec![link_preview(&mut sender, preview, ts).await],
                         None => Vec::new(),
@@ -1161,7 +1753,8 @@ async fn session(
                 }
                 // On its own task: an upload can take minutes, and the
                 // commands behind it should not wait for it.
-                Some(Command::SendFile { id, chat, path, mime, file_name, kind, width, height, caption, quote, ts }) => {
+                Some(Command::SendFile { id, chat, path, mime, file_name, kind, width, height, caption, quote, ts, expire }) => {
+                    know_timer(&chat, expire);
                     let mut manager = sender.clone();
                     tokio::task::spawn_local(async move {
                         let file = OutgoingFile { path, mime, file_name, kind, width, height, caption, quote };
@@ -1181,12 +1774,7 @@ async fn session(
                     emit(Event::Done { id, error });
                 }
                 Some(Command::Edit { id, chat, target_ts, text, ranges, quote, ts }) => {
-                    let quote = quote.map(|q| QuoteProto {
-                        id: Some(q.ts),
-                        author_aci: Some(q.author),
-                        text: Some(q.text),
-                        ..Default::default()
-                    });
+                    let quote = quote.map(SendQuote::into_proto);
                     // The whole message again, as it now is, naming the one first sent.
                     let message = DataMessage { body: Some(text), body_ranges: body_ranges(ranges), quote, ..Default::default() };
                     let wrap = |message| {
@@ -1210,10 +1798,10 @@ async fn session(
                     emit(Event::Done { id, error });
                 }
                 // On its own task: a busy group has many people to tell.
-                Some(Command::Read { id, messages, ts }) => {
+                Some(Command::Read { id, messages, ts, quiet }) => {
                     let mut manager = sender.clone();
                     tokio::task::spawn_local(async move {
-                        let error = mark_read(&mut manager, me, messages, ts).await.err();
+                        let error = mark_read(&mut manager, me, messages, ts, quiet).await.err();
                         emit(Event::Done { id, error });
                     });
                 }
@@ -1238,6 +1826,94 @@ async fn session(
                             Err(e) => (None, Some(e)),
                         };
                         emit(Event::Avatar { id, picture, error });
+                    });
+                }
+                // On its own task: typing must not wait behind a send, nor hold one up.
+                Some(Command::Typing { id, chat, active, ts }) => {
+                    let mut manager = sender.clone();
+                    tokio::task::spawn_local(async move {
+                        let error = send_typing(&mut manager, &chat, active, ts).await.err();
+                        emit(Event::Done { id, error });
+                    });
+                }
+                Some(Command::Block { id, target, blocked, ts }) => {
+                    let error = block(&mut sender, me, &blocklist, &target, blocked, ts).await.err();
+                    emit(Event::Done { id, error });
+                }
+                Some(Command::Timer { id, chat, secs, ts }) => {
+                    let error = if chat.starts_with(GROUP_PREFIX) {
+                        // A group's timer is a change to the group itself.
+                        Some("A group's timer can only be changed from your phone for now.".into())
+                    } else {
+                        // presage counts the timer's version up when one is given.
+                        let message = DataMessage {
+                            flags: Some(FLAG_EXPIRATION_TIMER_UPDATE),
+                            expire_timer: Some(secs),
+                            ..Default::default()
+                        };
+                        send(&mut sender, &chat, message, ts).await.err()
+                    };
+                    emit(Event::Done { id, error });
+                }
+                Some(Command::Forget { id, chat, timestamps }) => {
+                    let error = match thread_named(&chat) {
+                        Some(thread) => {
+                            let mut store = sender.store().clone();
+                            let mut error = None;
+                            for ts in timestamps {
+                                if let Err(e) = store.delete_message(&thread, ts).await {
+                                    error = Some(e.to_string());
+                                }
+                            }
+                            error
+                        }
+                        None => Some("Unknown chat.".into()),
+                    };
+                    emit(Event::Done { id, error });
+                }
+                Some(Command::ViewOnceOpen { id, sender: author, target_ts, ts }) => {
+                    let error = view_once_open(&mut sender, me, &author, target_ts, ts).await.err();
+                    emit(Event::Done { id, error });
+                }
+                Some(Command::Respond { id, chat, action, ts }) => {
+                    let error = respond(&mut sender, me, &chat, &action, ts).await.err();
+                    emit(Event::Done { id, error });
+                }
+                // On its own task: a pack is many uploads.
+                Some(Command::UploadPack { id, title, author, stickers, install, ts }) => {
+                    let (mut manager, service) = (sender.clone(), service.clone());
+                    tokio::task::spawn_local(async move {
+                        let uploaded = match &service {
+                            Some(service) => stickers::upload_pack(service, &title, &author, stickers).await,
+                            None => Err("The Signal session could not be read.".into()),
+                        };
+                        let event = match uploaded {
+                            Ok((pack_id, pack_key)) => {
+                                // The pack is on Signal either way; the phone can still add it later.
+                                if install && let Err(e) = stickers::sync_pack(&mut manager, me, &pack_id, &pack_key, true, ts).await {
+                                    eprintln!("signal: the new pack was not installed on the phone: {e}");
+                                }
+                                Event::Pack { id, pack_id: Some(pack_id), pack_key: Some(pack_key), error: None }
+                            }
+                            Err(e) => Event::Pack { id, pack_id: None, pack_key: None, error: Some(e) },
+                        };
+                        emit(event);
+                    });
+                }
+                Some(Command::InstallPack { id, pack_id, pack_key, install, ts }) => {
+                    let error = stickers::sync_pack(&mut sender, me, &pack_id, &pack_key, install, ts).await.err();
+                    emit(Event::Done { id, error });
+                }
+                Some(Command::SendSticker { id, chat, pack_id, pack_key, sticker_id, emoji, path, mime, quote, ts, expire }) => {
+                    know_timer(&chat, expire);
+                    let mut manager = sender.clone();
+                    tokio::task::spawn_local(async move {
+                        let sticker = stickers::OutgoingSticker { chat, pack_id, pack_key, sticker_id, emoji, path, mime, quote };
+                        let (media, error) = match stickers::send_sticker(&mut manager, sticker, ts).await {
+                            Ok(media) => (Some(media), None),
+                            Err(e) => (None, Some(e)),
+                        };
+                        emit(Event::Uploaded { id, media, error });
                     });
                 }
                 Some(Command::Link) => {}
@@ -1291,7 +1967,16 @@ async fn run(path: String) {
                         | Command::React { id, .. }
                         | Command::Read { id, .. }
                         | Command::Media { id, .. }
-                        | Command::Avatar { id, .. },
+                        | Command::Avatar { id, .. }
+                        | Command::Typing { id, .. }
+                        | Command::Block { id, .. }
+                        | Command::Respond { id, .. }
+                        | Command::ViewOnceOpen { id, .. }
+                        | Command::Timer { id, .. }
+                        | Command::Forget { id, .. }
+                        | Command::UploadPack { id, .. }
+                        | Command::InstallPack { id, .. }
+                        | Command::SendSticker { id, .. },
                     ) => emit(Event::Done { id, error: Some("Signal is not linked.".into()) }),
                     None => return,
                 }
@@ -1331,6 +2016,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_quoted_photo_reads_as_one() {
+        assert_eq!(quote_text(None, &[("image/jpeg", None)]), "Photo");
+        assert_eq!(quote_text(Some("look".into()), &[("image/jpeg", None)]), "Photo: look");
+        assert_eq!(quote_text(None, &[("application/pdf", Some("cv.pdf".into()))]), "cv.pdf");
+        assert_eq!(quote_text(Some("hi".into()), &[]), "hi");
+        assert_eq!(quote_text(None, &[]), "Message");
+    }
+
+    #[test]
     fn albums_and_files_are_summarized() {
         let photos = [("image", None), ("image", None)];
         assert_eq!(summarize(Some("hi".into()), &photos), Some(("image", Some("hi".into()), Some("2 photos".into()))));
@@ -1363,6 +2057,7 @@ mod marker_tests {
         // A look that starts or ends on a space keeps its marker beside the word.
         assert_eq!(with_markers("a big one", &[(1, 5, Look::Bold)]), "a *big* one");
         assert_eq!(with_markers("x = 1", &[(0, 5, Look::Mono)]), "`x = 1`");
+        assert_eq!(with_markers("he did it", &[(3, 6, Look::Spoiler)]), "he ||did it||");
         // Offsets count UTF-16 units: the emoji takes two.
         assert_eq!(with_markers("😅 ok", &[(3, 2, Look::Italic)]), "😅 _ok_");
     }

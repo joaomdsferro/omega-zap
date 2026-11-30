@@ -13,13 +13,13 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Integer, Text};
 
-use super::{ChatStore, MAX_MESSAGES_PER_CHAT, Purge, STORE_VERSION, StoredChat, StoredMessage, fold, search_text, search_words};
+use super::{ChatStore, MAX_MESSAGES_PER_CHAT, Purge, STORE_VERSION, StoredChat, StoredMessage, fold, search_text};
 use crate::account::lock;
 
 /// The database's file name in an account's folder.
 pub const FILE: &str = "history.db";
 /// The layout of the tables below; a newer one is refused, not guessed at.
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA: &str = "
     PRAGMA journal_mode = WAL;
@@ -37,6 +37,47 @@ const SCHEMA: &str = "
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS messages_by_time ON messages (chat, ts_ms);
 ";
+
+/// Layout 2: a trigram index of the searchable messages, so a search finds
+/// any part of a word without reading every message. `search_keys` gives
+/// each message the number the index needs, as `messages` has none: its time
+/// times 4096 plus a count, so the index walks newest first and
+/// stops at the limit. The triggers keep it in step with every write, move
+/// and purge.
+const SEARCH_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS search_keys (n INTEGER PRIMARY KEY, chat TEXT NOT NULL, id TEXT NOT NULL, UNIQUE (chat, id));
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_search USING fts5(folded, chat UNINDEXED, id UNINDEXED, tokenize = 'trigram');
+    CREATE TRIGGER IF NOT EXISTS search_add AFTER INSERT ON messages BEGIN
+        INSERT OR IGNORE INTO search_keys (n, chat, id)
+            SELECT (SELECT coalesce(max(n) + 1, new.ts_ms * 4096) FROM search_keys WHERE n >= new.ts_ms * 4096 AND n < (new.ts_ms + 1) * 4096), new.chat, new.id
+            WHERE new.deleted = 0 AND new.folded <> '';
+        INSERT INTO messages_search (rowid, folded, chat, id) SELECT n, new.folded, new.chat, new.id FROM search_keys WHERE chat = new.chat AND id = new.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS search_drop AFTER DELETE ON messages BEGIN
+        DELETE FROM messages_search WHERE rowid = (SELECT n FROM search_keys WHERE chat = old.chat AND id = old.id);
+        DELETE FROM search_keys WHERE chat = old.chat AND id = old.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS search_change AFTER UPDATE OF chat, ts_ms, deleted, folded ON messages
+    WHEN old.chat IS NOT new.chat OR old.ts_ms IS NOT new.ts_ms OR old.deleted IS NOT new.deleted OR old.folded IS NOT new.folded BEGIN
+        DELETE FROM messages_search WHERE rowid = (SELECT n FROM search_keys WHERE chat = old.chat AND id = old.id);
+        DELETE FROM search_keys WHERE chat = old.chat AND id = old.id;
+        INSERT OR IGNORE INTO search_keys (n, chat, id)
+            SELECT (SELECT coalesce(max(n) + 1, new.ts_ms * 4096) FROM search_keys WHERE n >= new.ts_ms * 4096 AND n < (new.ts_ms + 1) * 4096), new.chat, new.id
+            WHERE new.deleted = 0 AND new.folded <> '';
+        INSERT INTO messages_search (rowid, folded, chat, id) SELECT n, new.folded, new.chat, new.id FROM search_keys WHERE chat = new.chat AND id = new.id;
+    END;
+";
+
+/// Fills the index with what was saved before it existed, once.
+const SEARCH_BACKFILL: &str = "
+    INSERT OR IGNORE INTO search_keys (n, chat, id)
+        SELECT ts_ms * 4096 + row_number() OVER (PARTITION BY ts_ms ORDER BY chat, id) - 1, chat, id FROM messages WHERE deleted = 0 AND folded <> '';
+    INSERT INTO messages_search (rowid, folded, chat, id)
+        SELECT k.n, m.folded, m.chat, m.id FROM search_keys k JOIN messages m ON m.chat = k.chat AND m.id = k.id;
+";
+
+/// The trigram index matches only runs of at least this many characters.
+const TRIGRAM: usize = 3;
 
 pub struct HistoryDb {
     conn: SqliteConnection,
@@ -69,11 +110,13 @@ pub struct Changes {
     added: Vec<Row>,
     /// Chats cleared or deleted: their messages up to a time go.
     purged: Vec<Purge>,
+    /// Wipe the stored messages whose time ran out before this.
+    expire_before: Option<i64>,
 }
 
 impl Changes {
     pub fn is_empty(&self) -> bool {
-        self.meta.is_none() && self.chats.is_empty() && self.gone.is_empty() && self.messages.is_empty() && self.added.is_empty() && self.purged.is_empty()
+        self.meta.is_none() && self.chats.is_empty() && self.gone.is_empty() && self.messages.is_empty() && self.added.is_empty() && self.purged.is_empty() && self.expire_before.is_none()
     }
 }
 
@@ -152,7 +195,9 @@ impl HistoryDb {
         if version > SCHEMA_VERSION {
             return Err(format!("history: {} is from a newer Omega Zap (layout {version})", path.display()));
         }
-        conn.batch_execute(&format!("{SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};")).map_err(failed("set up its tables"))?;
+        let backfill = if version < 2 { SEARCH_BACKFILL } else { "" };
+        conn.batch_execute(&format!("{SCHEMA} BEGIN; {SEARCH_SCHEMA} {backfill} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))
+            .map_err(failed("set up its tables"))?;
         Ok(Self { conn, saved: Saved::default() })
     }
 
@@ -210,6 +255,7 @@ impl HistoryDb {
         let chats = std::mem::take(&mut store.chats);
         let evicted = std::mem::take(&mut store.evicted);
         out.purged = std::mem::take(&mut store.purged);
+        out.expire_before = store.expire_db_before.take();
         let meta = serde_json::to_string(&*store);
         store.chats = chats;
         match meta {
@@ -295,6 +341,17 @@ impl HistoryDb {
                         .bind::<BigInt, _>(purge.before_ms)
                         .execute(conn)?;
                 }
+                if let Some(before) = changes.expire_before {
+                    // As `sweep_expired` leaves them: a hidden, empty tombstone.
+                    let wiped = serde_json::to_string(&super::Content::wiped()).unwrap_or_else(|_| "{}".into());
+                    diesel::sql_query(
+                        "UPDATE messages SET deleted = 1, folded = '', data = json_set(data, '$.deleted', 'forMe', '$.content', json(?), '$.reactions', json('[]')) \
+                         WHERE deleted = 0 AND json_extract(data, '$.expires_at_ms') <= ?",
+                    )
+                    .bind::<Text, _>(&wiped)
+                    .bind::<BigInt, _>(before)
+                    .execute(conn)?;
+                }
                 for (id, data) in &changes.chats {
                     diesel::sql_query("INSERT INTO chats (id, data) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data")
                         .bind::<Text, _>(id)
@@ -351,26 +408,91 @@ impl HistoryDb {
         Ok(rows.into_iter().next().and_then(|Data { data }| serde_json::from_str(&data).ok()))
     }
 
-    /// Messages with every one of `words` (folded) in them, newest first.
+    /// Messages carrying the WhatsApp file whose hash is `sha256`, newest
+    /// first, as (chat, message id).
+    pub fn with_file(&mut self, sha256: &str, limit: usize) -> Result<Vec<(String, String)>, String> {
+        #[derive(QueryableByName)]
+        struct Found {
+            #[diesel(sql_type = Text)]
+            chat: String,
+            #[diesel(sql_type = Text)]
+            id: String,
+        }
+        let rows = diesel::sql_query(
+            "SELECT chat, id FROM messages WHERE deleted = 0 AND json_extract(data, '$.content.wa_media.sha256') = ? ORDER BY ts_ms DESC LIMIT ?",
+        )
+        .bind::<Text, _>(sha256)
+        .bind::<BigInt, _>(limit as i64)
+        .load::<Found>(&mut self.conn)
+        .map_err(failed("find a file"))?;
+        Ok(rows.into_iter().map(|f| (f.chat, f.id)).collect())
+    }
+
+    /// Messages with one of each of `terms` (folded) in them, newest first.
     /// Only `chat`'s, when given.
-    pub fn search(&mut self, words: &[String], chat: Option<&str>, limit: usize) -> Result<Vec<(String, StoredMessage)>, String> {
-        if words.is_empty() {
+    pub fn search(&mut self, terms: &[Vec<String>], chat: Option<&str>, limit: usize) -> Result<Vec<(String, StoredMessage)>, String> {
+        if terms.is_empty() {
             return Ok(Vec::new());
         }
+        // A word whose every form is long enough goes to the index; a
+        // shorter one is checked on what the index found.
+        let (indexed, short): (Vec<&Vec<String>>, Vec<&Vec<String>>) =
+            terms.iter().partition(|any| any.iter().all(|term| term.chars().count() >= TRIGRAM));
+        if indexed.is_empty() {
+            return self.scan(terms, chat, limit);
+        }
+        let phrase = |term: &String| format!("\"{}\"", term.replace('"', "\"\""));
+        let matching = indexed
+            .iter()
+            .map(|any| format!("({})", any.iter().map(phrase).collect::<Vec<_>>().join(" OR ")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut inner = String::from("SELECT rowid AS n, chat, id FROM messages_search WHERE messages_search MATCH ?");
+        if chat.is_some() {
+            inner.push_str(" AND chat = ?");
+        }
+        for any in &short {
+            let any = vec!["folded LIKE ? ESCAPE '\\'"; any.len()].join(" OR ");
+            inner.push_str(&format!(" AND ({any})"));
+        }
+        let sql = format!(
+            "SELECT m.chat AS key, m.data FROM ({inner} ORDER BY rowid DESC LIMIT ?) f \
+             JOIN messages m ON m.chat = f.chat AND m.id = f.id ORDER BY f.n DESC"
+        );
+        let mut query = diesel::sql_query(sql).into_boxed().bind::<Text, _>(matching);
+        if let Some(chat) = chat {
+            query = query.bind::<Text, _>(chat.to_string());
+        }
+        for term in short.into_iter().flatten() {
+            query = query.bind::<Text, _>(like(term));
+        }
+        let rows = query
+            .bind::<BigInt, _>(limit as i64)
+            .load::<Keyed>(&mut self.conn)
+            .map_err(failed("search"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|Keyed { key, data }| Some((key, serde_json::from_str(&data).ok()?)))
+            .collect())
+    }
+
+    /// `search` by reading every message, for words too short for the index.
+    fn scan(&mut self, terms: &[Vec<String>], chat: Option<&str>, limit: usize) -> Result<Vec<(String, StoredMessage)>, String> {
         let mut sql = String::from("SELECT chat AS key, data FROM messages WHERE deleted = 0");
         if chat.is_some() {
             sql.push_str(" AND chat = ?");
         }
-        for _ in words {
-            sql.push_str(" AND folded LIKE ? ESCAPE '\\'");
+        for any in terms {
+            let any = vec!["folded LIKE ? ESCAPE '\\'"; any.len()].join(" OR ");
+            sql.push_str(&format!(" AND ({any})"));
         }
         sql.push_str(" ORDER BY ts_ms DESC LIMIT ?");
         let mut query = diesel::sql_query(sql).into_boxed();
         if let Some(chat) = chat {
             query = query.bind::<Text, _>(chat.to_string());
         }
-        for word in words {
-            query = query.bind::<Text, _>(like(word));
+        for term in terms.iter().flatten() {
+            query = query.bind::<Text, _>(like(term));
         }
         let rows = query
             .bind::<BigInt, _>(limit as i64)
@@ -509,11 +631,18 @@ impl History {
             .flatten()
     }
 
-    /// Saved messages with every word of `query` in them, newest first;
-    /// only `chat`'s when given.
-    pub fn search(&self, query: &str, chat: Option<&str>, limit: usize) -> Vec<(String, StoredMessage)> {
-        let words = search_words(query);
-        self.with_db(|db| db.search(&words, chat, limit))
+    /// Saved messages carrying the WhatsApp file with this hash, newest first.
+    pub fn with_file(&self, sha256: &str, limit: usize) -> Vec<(String, String)> {
+        self.with_db(|db| db.with_file(sha256, limit))
+            .and_then(|found| found)
+            .inspect_err(|e| log::warn!("{e}"))
+            .unwrap_or_default()
+    }
+
+    /// Saved messages with one of each of `terms` (`ChatStore::search_terms`)
+    /// in them, newest first; only `chat`'s when given.
+    pub fn search(&self, terms: &[Vec<String>], chat: Option<&str>, limit: usize) -> Vec<(String, StoredMessage)> {
+        self.with_db(|db| db.search(terms, chat, limit))
             .and_then(|found| found)
             .inspect_err(|e| log::warn!("{e}"))
             .unwrap_or_default()
@@ -546,9 +675,12 @@ mod tests {
                 reactions: Vec::new(),
                 wire: None,
                 read_by: Vec::new(),
+                receipts: Vec::new(),
                 starred: false,
                 deleted: None,
                 edited_ms: None,
+                expires_in: None,
+                expires_at_ms: None,
             },
         }
     }
@@ -587,9 +719,66 @@ mod tests {
         let older = db.older(chat, 50, 1000).unwrap();
         assert_eq!(older.len(), 50);
         assert_eq!(older[0].id, "m0000");
-        let found = db.search(&["message".into(), "7".into()], Some(chat), 1000).unwrap();
+        let found = db.search(&[vec!["message".into()], vec!["7".into()]], Some(chat), 1000).unwrap();
         assert!(found.iter().any(|(_, m)| m.id == "m0007"));
         assert!(found.iter().all(|(_, m)| m.content.text.as_deref().unwrap().contains('7')));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disappeared_messages_on_disk_are_wiped_but_kept() {
+        let dir = temp_dir("expire");
+        let chat = "351900000000@s.whatsapp.net";
+        let mut store = ChatStore::default();
+        let mut db = open(&dir);
+        for n in 0..=MAX_MESSAGES_PER_CHAT {
+            let mut message = incoming(chat, &format!("m{n:04}"), 10 + n as i64, "secret");
+            message.message.expires_in = Some(1);
+            message.message.expires_at_ms = Some(1_000 + n as i64);
+            store.ingest(message, false);
+        }
+        let changes = db.changes(&mut store);
+        db.write(changes).unwrap();
+        // m0000 is on disk only; m0001 is due too but still in memory.
+        store.sweep_expired(1_001);
+        let changes = db.changes(&mut store);
+        db.write(changes).unwrap();
+        for id in ["m0000", "m0001"] {
+            let gone = db.message(chat, id).unwrap().expect("kept as a tombstone");
+            assert_eq!(gone.deleted, Some(super::super::Deletion::ForMe), "{id}");
+            assert!(gone.content.text.is_none(), "{id}");
+        }
+        assert_eq!(db.message(chat, "m0002").unwrap().unwrap().content.text.as_deref(), Some("secret"));
+        assert!(db.search(&[vec!["secret".into()]], Some(chat), 1000).unwrap().iter().all(|(_, m)| m.id != "m0000"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn messages_are_found_by_the_file_they_carry() {
+        let dir = temp_dir("file");
+        let chat = "351900000000@s.whatsapp.net";
+        let mut store = ChatStore::default();
+        let mut db = open(&dir);
+        for (id, ts, hash) in [("a", 10, "c3RpY2tlcg=="), ("b", 20, "c3RpY2tlcg=="), ("c", 30, "b3RoZXI=")] {
+            let mut message = incoming(chat, id, ts, "");
+            message.message.content.wa_media = Some(crate::store::CdnRef {
+                path: "/v/x".into(),
+                key: "a2V5".into(),
+                sha256: hash.into(),
+                enc_sha256: "ZW5j".into(),
+                size: 1,
+                mime: Some("image/webp".into()),
+                width: 512,
+                height: 512,
+                kind: Some("sticker".into()),
+                file_name: None,
+            });
+            store.ingest(message, false);
+        }
+        let changes = db.changes(&mut store);
+        db.write(changes).unwrap();
+        let found = db.with_file("c3RpY2tlcg==", 5).unwrap();
+        assert_eq!(found, [(chat.to_string(), "b".to_string()), (chat.to_string(), "a".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -629,6 +818,53 @@ mod tests {
         db.write(changes).unwrap();
         assert!(db.message(lid, "m0000").unwrap().is_none());
         assert!(db.message(pn, "m0000").unwrap().is_some());
+        // The index moved with it.
+        let found = db.search(&[vec!["hi".into()]], Some(pn), 1000).unwrap();
+        assert!(found.iter().any(|(_, m)| m.id == "m0000"));
+        assert!(db.search(&[vec!["hi".into()]], Some(lid), 1000).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_index_finds_parts_of_words_and_follows_edits_and_deletes() {
+        let dir = temp_dir("index");
+        let chat = "351900000000@s.whatsapp.net";
+        let mut store = ChatStore::default();
+        let mut db = open(&dir);
+        for (n, text) in ["Vamos jantar amanhã", "o Ânderson chegou", "nada a ver"].iter().enumerate() {
+            store.ingest(incoming(chat, &format!("m{n}"), n as i64, text), false);
+        }
+        let changes = db.changes(&mut store);
+        db.write(changes).unwrap();
+        let ids = |db: &mut HistoryDb, terms: &[Vec<String>]| -> Vec<String> {
+            db.search(terms, None, 1000).unwrap().into_iter().map(|(_, m)| m.id).collect()
+        };
+        assert_eq!(ids(&mut db, &[vec!["and".into()]]), ["m1"]);
+        assert_eq!(ids(&mut db, &[vec!["ama".into()], vec!["ja".into()]]), ["m0"]);
+        // Newest first; a quote in the query is only a character.
+        assert_eq!(ids(&mut db, &[vec!["nde".into(), "ada".into()]]), ["m2", "m1"]);
+        assert!(ids(&mut db, &[vec!["a\"b".into()]]).is_empty());
+        diesel::sql_query("DELETE FROM messages WHERE id = 'm1'").execute(&mut db.conn).unwrap();
+        assert!(ids(&mut db, &[vec!["and".into()]]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_from_before_the_index_is_indexed_when_opened() {
+        let dir = temp_dir("backfill");
+        let chat = "351900000000@s.whatsapp.net";
+        let mut store = ChatStore::default();
+        let mut db = open(&dir);
+        store.ingest(incoming(chat, "m0", 1, "saved before"), false);
+        let changes = db.changes(&mut store);
+        db.write(changes).unwrap();
+        db.conn
+            .batch_execute("DROP TRIGGER search_add; DROP TRIGGER search_drop; DROP TRIGGER search_change; DROP TABLE messages_search; DROP TABLE search_keys; PRAGMA user_version = 1;")
+            .unwrap();
+        drop(db);
+        let mut db = open(&dir);
+        let found = db.search(&[vec!["before".into()]], None, 10).unwrap();
+        assert_eq!(found.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,26 +1,29 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent } from "react";
-import type { AccountId } from "../accounts/accounts";
-import type { DeliveryStatus, LinkPreview, Message, ReplyQuote } from "../backend";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import { hasSpoilers, isWhatsApp, type AccountId } from "../accounts/accounts";
+import type { DeliveryStatus, GroupMember, LinkPreview, Message, ReplyQuote } from "../backend";
 import { authorColor } from "../lib/avatar";
-import { formatMessageTime, formatVoiceDuration } from "../lib/format";
-import { URL_PATTERN, fetchLinkPreview, isPlayable, readyLinkPreview } from "../lib/links";
+import { formatMessageTime, formatVoiceDuration, timerLabel } from "../lib/format";
+import { fetchLinkPreview, findLinks, isPlayable, readyLinkPreview } from "../lib/links";
 import { useSettings } from "../settings/settings";
-import { Attachments } from "./Attachments";
+import { Attachments, HdBadge, isVisual, plays, useMediaUrl, useNear } from "./Attachments";
 import { Waveform } from "./AudioPlayer";
 import type { LoadMedia } from "./Attachments";
 import { LinkCard, openLink } from "./LinkCard";
 import { canEdit } from "./EditDialog";
 import { PollCard } from "./PollCard";
-import { ContactCards, PlaceCard } from "./SharedCards";
+import { ContactCards, PlaceCard, StickerPackCard } from "./SharedCards";
 import { canForward } from "./ForwardDialog";
+import { SenderAvatar } from "./Avatar";
 import {
   BlockedIcon,
   ChevronDownIcon,
+  ClockIcon,
   CopyIcon,
   EditIcon,
   FileIcon,
   ForwardIcon,
+  InfoIcon,
   PersonIcon,
   PinIcon,
   MoreIcon,
@@ -31,19 +34,23 @@ import {
   StarIcon,
   Ticks,
   TrashIcon,
+  ViewOnceIcon,
 } from "./Icons";
 import { PopupMenu } from "./PopupMenu";
 import type { MenuAction, MenuEntry } from "./PopupMenu";
 import { ReactionDetails } from "./ReactionDetails";
 import { ReactionPicker, type PickerAnchor } from "./ReactionPicker";
 import { Emoji, emojiOnlyCount, withEmoji } from "../lib/emoji";
-import { Formatted, FormattedLine } from "../lib/markup";
+import { Formatted, FormattedLine, shortened } from "../lib/markup";
 
 interface MessageBubbleProps {
   message: Message;
   /** The network decides how reactions look and which ones are offered. */
   account: AccountId;
   showAuthor: boolean;
+  /** Signal's groups: who wrote it, pictured beside the last of their row
+   * (`null` keeps the room on the others). */
+  sender?: GroupMember | null;
   /** First bubble of a run from the same sender: gets the tail. */
   tail: boolean;
   loadMedia?: LoadMedia;
@@ -52,6 +59,10 @@ interface MessageBubbleProps {
   loadLinkThumbnail?: (message: Message) => Promise<string>;
   /** Opens a photo or video full-window; `index` picks the attachment. */
   onOpenPhoto?: (message: Message, index: number) => void;
+  /** Opens a view-once photo or video, which then goes. */
+  onOpenViewOnce?: (message: Message) => void;
+  /** The message `replyTo` quotes, when it is loaded here: a photo shows in the quote and opens from it. */
+  quoted?: Message;
   onReact?: (message: Message, emoji: string) => void;
   /** Stars the message, or takes the star away. */
   onStar?: (message: Message) => void;
@@ -75,6 +86,8 @@ interface MessageBubbleProps {
   onEdit?: (message: Message) => void;
   /** Votes on a poll for the options picked; none takes the vote back. */
   onVote?: (message: Message, options: number[]) => Promise<void>;
+  /** Adds a sticker pack shared in the message to the library. */
+  onAddPack?: (message: Message) => Promise<void>;
   /** Opens a chat with a number from a contact card, digits only. */
   onMessageContact?: (waId: string, name: string) => void;
   /** Pins the message for everyone, or unpins it when `pinned`. */
@@ -83,16 +96,20 @@ interface MessageBubbleProps {
   onSelect?: (message: Message) => void;
   /** Further actions for the message's menu, such as a sticker's. */
   moreActions?: (message: Message) => MenuEntry[];
+  /** Sends again a text of ours that could not be sent. */
+  onRetry?: (message: Message) => void;
 }
 
-function Tail({ mine }: { mine: boolean }) {
+/** The point on the first bubble of a run; also drawn in the appearance preview. */
+export function Tail({ mine }: { mine: boolean }) {
   return (
     <svg
       viewBox="0 0 8 13"
       width="8"
       height="13"
       aria-hidden
-      className={["absolute top-0", mine ? "-right-2" : "-left-2 -scale-x-100"].join(" ")}
+      data-tail
+      className={["pointer-events-none absolute top-0", mine ? "-right-2" : "-left-2 -scale-x-100"].join(" ")}
       style={{ color: mine ? "var(--bubble-out)" : "var(--bubble-in)" }}
     >
       <path fill="currentColor" d="M5.2 1H0v11.2L6.9 3.3C8 1.9 7.2 1 5.2 1z" />
@@ -106,14 +123,95 @@ const STATUS_LABEL: Record<DeliveryStatus, string> = {
   read: "Read",
 };
 
+const RING_LENGTH = 2 * Math.PI * 6;
+
+/** When a message goes: "12:15:32", or "21 Oct, 09:00" on another day. */
+function expiryTime(at: number): string {
+  const when = new Date(at);
+  const time = when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  if (when.toDateString() === new Date().toDateString()) return time;
+  return `${when.toLocaleDateString([], { day: "numeric", month: "short" })}, ${time}`;
+}
+
+/** How long until then, in its two largest units, with seconds only in the last hour: "2 hours, 5 minutes". */
+function timeLeft(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const parts: [number, string][] = [
+    [Math.floor(total / 86400), "day"],
+    [Math.floor((total % 86400) / 3600), "hour"],
+    [Math.floor((total % 3600) / 60), "minute"],
+    [total % 60, "second"],
+  ];
+  const first = parts.findIndex(([n]) => n > 0);
+  if (first === -1) return "now";
+  const shown = parts.slice(first, first + 2).filter(([n], i) => n > 0 && (i === 0 || first + i < 3 || total < 3600));
+  return shown.map(([n, unit]) => `${n} ${unit}${n === 1 ? "" : "s"}`).join(", ");
+}
+
+/** A ring by the time that empties as the message's time runs out, as Signal's apps show it. Full until its countdown starts. */
+function TimerRing({ seconds, at }: { seconds: number; at?: number }) {
+  // Worked out once per countdown: changing the animation as it runs would make it jump.
+  const ring = useMemo(() => {
+    const left = at === undefined ? seconds * 1000 : Math.max(0, at - Date.now());
+    return { left, gone: RING_LENGTH * (1 - left / (seconds * 1000)) };
+  }, [at, seconds]);
+  // While pointed at, it says when the message goes and counts down to it.
+  const [hovered, setHovered] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!hovered || at === undefined) return;
+    setNow(Date.now());
+    const tick = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(tick);
+  }, [hovered, at]);
+  const label = at === undefined ? `Disappears ${timerLabel(seconds)} after it's seen` : `Disappears at ${expiryTime(at)}`;
+  return (
+    <span className="relative flex shrink-0" onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}>
+      <svg width="12" height="12" viewBox="0 0 16 16" role="img" aria-label={label}>
+        <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="2" opacity="0.3" />
+        <circle
+          key={at}
+          cx="8"
+          cy="8"
+          r="6"
+          fill="none"
+          stroke="var(--accent)"
+          strokeWidth="2"
+          strokeDasharray={RING_LENGTH}
+          transform="rotate(-90 8 8)"
+          className={at === undefined ? undefined : "timer-ring"}
+          style={{ strokeDashoffset: ring.gone, "--ring-from": `${ring.gone}px`, "--ring-to": `${RING_LENGTH}px`, animationDuration: `${ring.left}ms` } as CSSProperties}
+        />
+      </svg>
+      {hovered ? (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute right-1/2 bottom-full z-30 mb-1.5 translate-x-1/2 rounded-md bg-(--panel-header-bg) px-2 py-1 text-[12px] leading-4 whitespace-nowrap text-(--text-primary) tabular-nums"
+          style={{ boxShadow: "0 2px 5px rgba(11,20,26,.26), 0 2px 10px rgba(11,20,26,.16)" }}
+        >
+          {at === undefined ? label : `${label} · in ${timeLeft(at - now)}`}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 function Meta({ message, account, pinned }: { message: Message; account: AccountId; pinned?: boolean }) {
   return (
     <span className="flex items-center gap-1 text-[11px] leading-3.75 whitespace-nowrap text-(--bubble-meta)">
       {pinned ? <PinIcon size={11} aria-label="Pinned" aria-hidden={false} role="img" /> : null}
       {message.edited ? <span>Edited</span> : null}
       {message.starred ? <StarIcon size={11} filled aria-label="Starred" aria-hidden={false} role="img" /> : null}
+      {message.expiresIn ? <TimerRing seconds={message.expiresIn} at={message.expiresAt} /> : null}
       <time dateTime={message.sentAt}>{formatMessageTime(message.sentAt)}</time>
-      {message.fromMe && message.status ? (
+      {message.outbox === "sending" ? (
+        <ClockIcon size={13} strokeWidth={2.2} role="img" aria-hidden={false} aria-label="Sending" />
+      ) : message.outbox === "failed" ? (
+        <span className="flex items-center gap-0.5 font-medium text-(--danger)">
+          <InfoIcon size={13} strokeWidth={2.4} aria-hidden />
+          Not sent
+        </span>
+      ) : message.fromMe && message.status ? (
         <>
           <span className="text-[10px] opacity-80" aria-hidden>
             {STATUS_LABEL[message.status]}
@@ -159,7 +257,8 @@ function Photo({ message, loadMedia, onOpen }: Pick<MessageBubbleProps, "message
     return () => {
       alive = false;
     };
-  }, [near, message.id, message.hasMedia, loadMedia]);
+    // An HD copy that comes later swaps the file.
+  }, [near, message.id, message.hasMedia, message.hd, loadMedia]);
 
   // With the size known up front the picture takes its place before it loads,
   // so the messages around it stay put.
@@ -184,12 +283,20 @@ function Photo({ message, loadMedia, onOpen }: Pick<MessageBubbleProps, "message
         ].join(" ")}
       />
     );
-    return onOpen ? (
-      <button type="button" onClick={onOpen} aria-label={`Open ${label.toLowerCase()}`} className="mb-1 block max-w-full">
+    const shown = message.hd ? (
+      <span className="relative block w-fit max-w-full">
         {picture}
-      </button>
+        <HdBadge />
+      </span>
     ) : (
       picture
+    );
+    return onOpen ? (
+      <button type="button" onClick={onOpen} aria-label={`Open ${message.hd ? "HD " : ""}${label.toLowerCase()}`} className="mb-1 block max-w-full">
+        {shown}
+      </button>
+    ) : (
+      shown
     );
   }
   return (
@@ -214,7 +321,66 @@ function Photo({ message, loadMedia, onOpen }: Pick<MessageBubbleProps, "message
 const BIG_EMOJI = [0, 48, 40, 32];
 
 
-function Quote({ quote, onJumpTo }: { quote: ReplyQuote; onJumpTo?: (messageId: string) => void }) {
+/** The photo or video a quoted message carries, as the viewer names it. */
+function quotedPicture(message: Message | undefined) {
+  if (!message || message.deleted || !message.hasMedia) return null;
+  if (message.attachments?.length) {
+    const index = message.attachments.findIndex(isVisual);
+    return index < 0 ? null : { index, video: plays(message.attachments[index]) };
+  }
+  return message.kind === "image" ? { index: 0, video: false } : null;
+}
+
+/** The quoted photo, small, at the quote's end as WhatsApp shows it. Videos aren't fetched just for this. */
+function QuoteThumb({ message, index, video, loadMedia }: { message: Message; index: number; video: boolean; loadMedia?: LoadMedia }) {
+  const el = useRef<HTMLSpanElement>(null);
+  const near = useNear(el);
+  const url = useMediaUrl(message, index, loadMedia, near && !video);
+  return (
+    <span ref={el} className="-my-1.5 -mr-2 ml-2 flex h-15.5 w-15.5 shrink-0 items-center justify-center overflow-hidden bg-(--quote-bg) text-(--text-secondary)">
+      {video ? <PlayIcon size={20} /> : url && url !== "failed" ? <img src={url} alt="" draggable={false} className="h-full w-full object-cover" /> : null}
+    </span>
+  );
+}
+
+/** A view-once photo or video: opened from here, once; then only "Viewed" is left, as on Signal. */
+function ViewOnceCard({ message, onOpen, spacer }: { message: Message; onOpen?: () => void; spacer: ReactNode }) {
+  const state = message.viewOnce!.state;
+  const what = message.viewOnce?.attachment?.kind === "video" || message.mediaLabel?.endsWith("video") ? "Video" : "Photo";
+  const label = state === "viewed" ? "Viewed" : what;
+  const body = (
+    <>
+      <ViewOnceIcon size={22} className={state === "unopened" ? "shrink-0 text-(--accent)" : "shrink-0 text-(--bubble-meta)"} />
+      <span className={state === "viewed" ? "text-(--text-secondary)" : ""}>{label}</span>
+      {spacer}
+    </>
+  );
+  return onOpen ? (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`View-once ${what.toLowerCase()}, opens once`}
+      title="Opens once, then it's gone"
+      className="mb-0.5 flex items-center gap-2 rounded-md px-1 py-1 text-[14.2px] font-medium text-(--text-primary) hover:bg-(--hover-bg) focus-visible:outline-2 focus-visible:outline-(--accent)"
+    >
+      {body}
+    </button>
+  ) : (
+    <p className="mb-0.5 flex items-center gap-2 px-1 py-1 text-[14.2px]" aria-label={state === "viewed" ? `View-once ${what.toLowerCase()}, viewed` : `View-once ${what.toLowerCase()}`}>
+      {body}
+    </p>
+  );
+}
+
+function Quote({ quote, onJumpTo, quoted, loadMedia, onOpenPhoto, spoilers }: {
+  quote: ReplyQuote;
+  spoilers?: boolean;
+  onJumpTo?: (messageId: string) => void;
+  quoted?: Message;
+  loadMedia?: LoadMedia;
+  onOpenPhoto?: (message: Message, index: number) => void;
+}) {
+  const picture = loadMedia ? quotedPicture(quoted) : null;
   // Ours stands out with a tag; anyone else's is in the colour of their name.
   const color = quote.fromMe ? "var(--accent)" : authorColor(quote.author);
   const body = (
@@ -230,16 +396,31 @@ function Quote({ quote, onJumpTo }: { quote: ReplyQuote; onJumpTo?: (messageId: 
         </p>
       )}
       <p className="line-clamp-2 text-[13.2px] text-(--text-secondary)">
-        <FormattedLine text={quote.text ?? ""} emojiSize={17} />
+        <FormattedLine text={quote.text ?? ""} emojiSize={17} spoilers={spoilers} />
       </p>
     </>
   );
-  const box = "mb-1 block w-full overflow-hidden rounded-[7.5px] border-l-4 bg-(--quote-bg) px-2 py-1.5 text-left";
+  const box = "mb-1 flex w-full items-center overflow-hidden rounded-[7.5px] border-l-4 bg-(--quote-bg) px-2 py-1.5 text-left";
+  const content = (
+    <>
+      <span className="block min-w-0 flex-1">{body}</span>
+      {picture && quoted ? <QuoteThumb message={quoted} index={picture.index} video={picture.video} loadMedia={loadMedia} /> : null}
+    </>
+  );
+  const hover = "transition-colors hover:bg-[color-mix(in_oklab,var(--quote-bg),var(--text-primary)_6%)]";
+  // A quoted photo opens itself; anything else takes you to the message.
+  if (picture && quoted && onOpenPhoto) {
+    return (
+      <button type="button" onClick={() => onOpenPhoto(quoted, picture.index)} aria-label={`Open the ${picture.video ? "video" : "photo"} from ${quote.author}`} style={{ borderColor: color }} className={`${box} ${hover}`}>
+        {content}
+      </button>
+    );
+  }
   const id = quote.id;
-  if (!id || !onJumpTo) return <div className={box} style={{ borderColor: color }}>{body}</div>;
+  if (!id || !onJumpTo) return <div className={box} style={{ borderColor: color }}>{content}</div>;
   return (
-    <button type="button" onClick={() => onJumpTo(id)} aria-label={`Go to the message from ${quote.author}`} style={{ borderColor: color }} className={`${box} transition-colors hover:bg-[color-mix(in_oklab,var(--quote-bg),var(--text-primary)_6%)]`}>
-      {body}
+    <button type="button" onClick={() => onJumpTo(id)} aria-label={`Go to the message from ${quote.author}`} style={{ borderColor: color }} className={`${box} ${hover}`}>
+      {content}
     </button>
   );
 }
@@ -270,7 +451,7 @@ const LONG_PRESS_MS = 450;
 /** WhatsApp's forwarding score from which a message counts as forwarded many times. */
 const FORWARDED_MANY = 5;
 
-export const MessageBubble = memo(function MessageBubble({ message, account, showAuthor, tail, loadMedia, openMedia, loadLinkThumbnail, onOpenPhoto, onReact, onStar, onReply, onForward, onDelete, onJumpTo, onOpenPerson, flash, highlight, pinned, onEdit, onPin, onSelect, onVote, onMessageContact, moreActions }: MessageBubbleProps) {
+export const MessageBubble = memo(function MessageBubble({ message, account, showAuthor, sender, tail, loadMedia, openMedia, loadLinkThumbnail, onOpenPhoto, onOpenViewOnce, quoted, onReact, onStar, onReply, onForward, onDelete, onJumpTo, onOpenPerson, flash, highlight, pinned, onEdit, onPin, onSelect, onVote, onAddPack, onMessageContact, moreActions, onRetry }: MessageBubbleProps) {
   const { settings } = useSettings();
   const [picking, setPicking] = useState(false);
   // The reactions' details, opened from their pill.
@@ -291,23 +472,50 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
   // A poll's text is its question, shown in the poll.
   const hasText = Boolean(message.text) && !message.poll;
   /** Drawn as itself rather than as a file placeholder. */
-  const shared = Boolean(message.poll || message.place || message.contacts?.length);
+  const shared = Boolean(message.poll || message.place || message.contacts?.length || message.stickerPack);
   const bigEmoji = useMemo(
     () => (message.kind === "text" && !message.attachments?.length ? emojiOnlyCount(message.text ?? "") : 0),
     [message.kind, message.attachments, message.text],
   );
   // A link that came without a card gets one made from the page itself.
   const bareLink = useMemo(
-    () => (message.linkPreview || message.deleted ? undefined : message.text?.match(URL_PATTERN)?.[0]),
+    () => (message.linkPreview || message.deleted ? undefined : (message.text ? findLinks(message.text)[0]?.href : undefined)),
     [message.linkPreview, message.deleted, message.text],
   );
   const fetched = useFetchedPreview(settings.fetchLinkPreviews ? bareLink : undefined);
   // A video link gets a card to play it from even when there is none to show.
   const linkPreview = useMemo(() => {
     if (message.linkPreview || fetched) return message.linkPreview ?? fetched ?? undefined;
-    const url = settings.inlineVideos ? message.text?.match(URL_PATTERN)?.find(isPlayable) : undefined;
+    const url = settings.inlineVideos ? message.text ? findLinks(message.text).map((l) => l.href).find(isPlayable) : undefined : undefined;
     return url ? { url } : undefined;
   }, [message.linkPreview, fetched, message.text, settings.inlineVideos]);
+  /** A long text shows its start until "Read more"; a search's hits show it whole. */
+  const [expanded, setExpanded] = useState(false);
+  const { shortenLongTexts, longTextChars, longTextLines } = settings;
+  const shortText = useMemo(
+    () =>
+      !shortenLongTexts || highlight?.length || !message.text
+        ? undefined
+        : shortened(message.text, longTextChars, longTextLines, hasSpoilers(account)),
+    [shortenLongTexts, longTextChars, longTextLines, highlight, message.text, account],
+  );
+  const cut = shortText !== undefined && !expanded;
+  /** Set on "Show less", so the bubble is brought back into view once it is short. */
+  const collapsed = useRef(false);
+  /** A short flash on the bubble, after "Show less" scrolled to it. */
+  const [found, setFound] = useState(false);
+  useLayoutEffect(() => {
+    if (!collapsed.current || !bubble.current) return;
+    collapsed.current = false;
+    const top = bubble.current.getBoundingClientRect().top;
+    bubble.current.scrollIntoView({ block: "nearest" });
+    if (bubble.current.getBoundingClientRect().top !== top) setFound(true);
+  }, [expanded]);
+  useEffect(() => {
+    if (!found) return;
+    const id = window.setTimeout(() => setFound(false), 800);
+    return () => window.clearTimeout(id);
+  }, [found]);
   // Inline meta: an invisible spacer reserves room so the time sits on the
   // last text line when it fits, as in WhatsApp.
   // The spacer is an invisible copy of the meta, so it always matches its width.
@@ -365,7 +573,7 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
   const soundOnly =
     !hasText && !message.linkPreview && Boolean(message.attachments?.length) &&
     message.attachments!.every((attachment) => attachment.kind === "voice" || attachment.kind === "audio");
-  const whatsapp = account === "whatsapp";
+  const whatsapp = isWhatsApp(account);
   const react = deleted ? undefined : onReact;
 
   // The same actions, in the order each network's own app lists them.
@@ -458,16 +666,21 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
       ref={row}
       data-message-id={message.id}
       className={[
-        "group/message flex items-center gap-1 px-[5%]",
+        // Only the bubble and its buttons show the buttons, not the empty width
+        // beside them, so passing over the chat doesn't light up every row.
+        "group/message pointer-events-none flex items-center gap-1 px-[5%] [&>*]:pointer-events-auto",
         mine ? "flex-row-reverse" : "flex-row",
         tail ? "mt-3" : "mt-0.5",
         reactions.length > 0 ? "mb-5" : "",
         flash ? "message-flash" : "",
+        found ? "message-flash message-flash-short" : "",
       ].join(" ")}
     >
+      {sender !== undefined && !mine ? <SenderAvatar member={sender} onOpen={onOpenPerson} /> : null}
       <div
         ref={bubble}
         data-bubble
+        data-tail={tail ? (mine ? "out" : "in") : undefined}
         onPointerDown={startPress}
         onPointerMove={movePress}
         onPointerUp={cancelPress}
@@ -479,7 +692,7 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
           openMenu(event.clientX, event.clientY);
         }}
         className={[
-          "relative max-w-[min(65%,560px)] min-w-22 rounded-[7.5px] px-1.75 pt-1.5 pb-2 text-[14.2px] leading-4.75 text-(--text-primary)",
+          "group/bubble relative max-w-[min(65%,560px)] min-w-22 rounded-[7.5px] px-1.75 pt-1.5 pb-2 text-[14.2px] leading-4.75 text-(--text-primary)",
           tail ? (mine ? "rounded-tr-none" : "rounded-tl-none") : "",
         ].join(" ")}
         style={{
@@ -513,8 +726,11 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
             aria-haspopup="menu"
             aria-expanded={menu !== null}
             className={[
-              "absolute top-0.5 right-0.5 z-[1] flex h-6 w-9 items-start justify-end rounded-tr-[7.5px] pt-0.5 pr-1 text-(--bubble-meta) transition-opacity group-hover/message:opacity-100 focus-visible:opacity-100",
+              "absolute top-0.5 right-0.5 z-1 flex h-6 w-9 items-start justify-end rounded-tr-[7.5px] pt-0.5 pr-1 text-(--bubble-meta) transition-opacity group-hover/bubble:opacity-100 focus-visible:opacity-100",
               menu ? "opacity-100" : "opacity-0",
+              // While text is being selected (mouse held down elsewhere in the
+              // bubble) it steps aside, so the drag reaches the words under it.
+              menu ? "" : "group-active/bubble:not-active:pointer-events-none group-active/bubble:not-active:opacity-0",
             ].join(" ")}
             style={{
               background: `radial-gradient(at top right, ${mine ? "var(--bubble-out)" : "var(--bubble-in)"} 60%, transparent 80%)`,
@@ -542,7 +758,7 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
         ) : null}
 
         {message.replyTo ? (
-          <Quote quote={message.replyTo} onJumpTo={onJumpTo} />
+          <Quote quote={message.replyTo} onJumpTo={onJumpTo} quoted={quoted} loadMedia={loadMedia} onOpenPhoto={onOpenPhoto} spoilers={hasSpoilers(account)} />
         ) : null}
 
         {message.attachments?.length ? (
@@ -569,9 +785,21 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
 
         {message.place && !deleted ? <PlaceCard place={message.place} /> : null}
 
+        {message.stickerPack && !deleted ? (
+          <StickerPackCard pack={message.stickerPack} onAdd={onAddPack ? () => onAddPack(message) : undefined} />
+        ) : null}
+
         {message.contacts?.length && !deleted ? <ContactCards cards={message.contacts} onMessage={onMessageContact} /> : null}
 
-        {message.kind === "media" && !message.attachments?.length && !shared ? (
+        {message.viewOnce && !deleted ? (
+          <ViewOnceCard
+            message={message}
+            onOpen={onOpenViewOnce && message.viewOnce.state === "unopened" ? () => onOpenViewOnce(message) : undefined}
+            spacer={metaSpacer}
+          />
+        ) : null}
+
+        {message.kind === "media" && !message.attachments?.length && !shared && !message.viewOnce ? (
           <div className="mb-1 flex items-center gap-3 rounded-md bg-(--quote-bg) px-3 py-2.5">
             <FileIcon size={26} className="shrink-0 text-(--icon)" />
             <span className="min-w-0 truncate text-[14px]">{message.mediaLabel ?? "Attachment"}</span>
@@ -610,10 +838,34 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
               {withEmoji(message.text ?? "", BIG_EMOJI[bigEmoji])}
             </p>
           ) : (
-            <p className="px-0.5 wrap-break-word whitespace-pre-wrap">
-              <Formatted text={message.text ?? ""} onLink={openLink} highlight={highlight} mentions={message.mentions} onMention={onOpenPerson} />
-              {metaSpacer}
-            </p>
+            <>
+              <p className={["px-0.5 wrap-break-word whitespace-pre-wrap", cut ? "read-more-fade" : ""].join(" ")}>
+                <Formatted text={(cut ? shortText : message.text) ?? ""} onLink={openLink} highlight={highlight} mentions={message.mentions} onMention={onOpenPerson} links={message.textLinks} spoilers={hasSpoilers(account)} />
+                {shortText === undefined ? metaSpacer : null}
+              </p>
+              {shortText !== undefined ? (
+                // Open, "Show less" stays at the bottom of the chat while the message runs past it.
+                <p className={["mt-1 px-0.5", expanded ? "pointer-events-none sticky bottom-3 z-1" : ""].join(" ")}>
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    onClick={() => {
+                      collapsed.current = expanded;
+                      setExpanded(!expanded);
+                    }}
+                    className={[
+                      "read-more-pill pointer-events-auto inline-flex items-center gap-0.5 rounded-full py-0.75 pr-2 pl-3 text-[13.5px] font-semibold text-(--accent-strong)",
+                      expanded ? "read-more-pill-stuck" : "",
+                    ].join(" ")}
+                    style={{ "--pill-base": mine ? "var(--bubble-out)" : "var(--bubble-in)" } as CSSProperties}
+                  >
+                    {expanded ? "Show less" : "Read more"}
+                    <ChevronDownIcon size={18} className={expanded ? "rotate-180" : undefined} />
+                  </button>
+                  {metaSpacer}
+                </p>
+              ) : null}
+            </>
           )
         ) : null}
 
@@ -687,6 +939,28 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
             }}
           />
         ) : null}
+
+        {message.outbox === "failed" && onRetry ? (
+          // Kept, with what was written, until it is sent or let go.
+          <div className="mt-1.5 flex items-center justify-end gap-1 border-t border-(--bubble-meta)/25 pt-1">
+            {onDelete ? (
+              <button
+                type="button"
+                onClick={() => onDelete(message)}
+                className="rounded px-2 py-1 text-[13px] text-(--text-secondary) hover:bg-(--bubble-meta)/15"
+              >
+                Delete
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => onRetry(message)}
+              className="rounded px-2 py-1 text-[13px] font-medium text-(--accent) hover:bg-(--bubble-meta)/15"
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {react ? (
@@ -696,8 +970,8 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
           aria-label="React"
           aria-expanded={picking}
           className={[
-            "flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[rgba(11,20,26,.35)] text-white transition-opacity group-hover/message:opacity-100 focus-visible:opacity-100",
-            picking ? "opacity-100" : "opacity-0",
+            "relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[rgba(11,20,26,.35)] text-white group-hover/message:opacity-100 focus-visible:opacity-100 before:absolute before:inset-y-0 before:-inset-x-1 before:content-['']",
+            picking ? "opacity-100" : "invisible opacity-0 group-hover/message:visible group-focus-within/message:visible",
           ].join(" ")}
         >
           <SmileIcon size={18} />
@@ -716,8 +990,8 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
           aria-haspopup="menu"
           aria-expanded={menu !== null}
           className={[
-            "flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[rgba(11,20,26,.35)] text-white transition-opacity group-hover/message:opacity-100 focus-visible:opacity-100",
-            picking || menu ? "opacity-100" : "opacity-0",
+            "relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[rgba(11,20,26,.35)] text-white group-hover/message:opacity-100 focus-visible:opacity-100 before:absolute before:inset-y-0 before:-inset-x-1 before:content-['']",
+            picking || menu ? "opacity-100" : "invisible opacity-0 group-hover/message:visible group-focus-within/message:visible",
           ].join(" ")}
         >
           <MoreIcon size={18} />
@@ -736,8 +1010,8 @@ export const MessageBubble = memo(function MessageBubble({ message, account, sho
           aria-pressed={Boolean(message.starred)}
           title={message.starred ? "Unstar" : "Star"}
           className={[
-            "flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[rgba(11,20,26,.35)] text-white transition-opacity group-hover/message:opacity-100 focus-visible:opacity-100",
-            picking ? "opacity-100" : "opacity-0",
+            "relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[rgba(11,20,26,.35)] text-white group-hover/message:opacity-100 focus-visible:opacity-100 before:absolute before:inset-y-0 before:-inset-x-1 before:content-['']",
+            picking ? "opacity-100" : "invisible opacity-0 group-hover/message:visible group-focus-within/message:visible",
           ].join(" ")}
         >
           <StarIcon size={16} filled={message.starred} />

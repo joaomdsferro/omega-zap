@@ -89,7 +89,7 @@ interface SidebarProps {
 }
 
 /** Searches shorter than this look only at chat names. */
-const MIN_MESSAGE_SEARCH = 2;
+const MIN_MESSAGE_SEARCH = 3;
 /** Typing goes on for this long before messages are searched. */
 const SEARCH_DELAY_MS = 150;
 

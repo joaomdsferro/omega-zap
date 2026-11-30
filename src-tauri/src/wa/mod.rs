@@ -1,6 +1,6 @@
 pub mod commands;
 mod convert;
-mod stickers;
+pub mod stickers;
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use whatsapp_rust::download::{DownloadParams, MediaType};
+use whatsapp_rust::download::{DownloadParams, MediaDecryptionError, MediaType};
 use whatsapp_rust::features::{GroupDescription, GroupSubject, PreviousDescription, SyncActionMessageRange};
 use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
 use whatsapp_rust::http::HttpRequest;
@@ -21,13 +21,15 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
 use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
-use whatsapp_rust::wacore::types::presence::{ChatPresence, ChatPresenceMedia, ReceiptType};
+use whatsapp_rust::wacore::types::message::AddressingMode;
+use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::waproto::buffa::MessageField;
 use whatsapp_rust::waproto::whatsapp::sync_action_value::label_edit_action::ListType;
 use whatsapp_rust::waproto::whatsapp::sync_action_value::{FavoritesAction, LabelEditAction, favorites_action};
 use whatsapp_rust::{
-    AppStateResyncMode, ChatStateType, ErrorChainExt, MediaRetryResult, MediaReuploadRequest, PresencePolicy, PresenceStatus,
-    PinDuration, ProfilePictureLookup, RevokeType, UploadOptions, WAPatchName, message_key, message_range, schemas,
+    AppStateResyncMode, ErrorChainExt, MediaRetryResult, MediaReuploadRequest, PresencePolicy, PresenceStatus,
+    EditRequest, MessageId, MessageRef, PinDuration, ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
+    RevokeType, UploadOptions, WAPatchName, message_range, schemas,
 };
 
 use crate::account::{
@@ -117,8 +119,105 @@ impl From<CdnError> for String {
     }
 }
 
+/// Which WhatsApp app a session is linked to. WhatsApp Business links the
+/// same way and speaks the same protocol; each keeps its own session, chats
+/// and files, in its own folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Personal,
+    Business,
+}
+
+impl Kind {
+    /// The account's name in the UI and in notifications.
+    pub fn account(self) -> &'static str {
+        match self {
+            Kind::Personal => "whatsapp",
+            Kind::Business => "business",
+        }
+    }
+
+    /// What the phone calls WhatsApp's own chat in this app.
+    fn official_name(self) -> &'static str {
+        match self {
+            Kind::Personal => "WhatsApp",
+            Kind::Business => "WhatsApp Business",
+        }
+    }
+
+    /// The account's folder, under the app's data folder.
+    pub fn dir(self, data: &std::path::Path) -> PathBuf {
+        match self {
+            Kind::Personal => data.to_path_buf(),
+            Kind::Business => data.join("business"),
+        }
+    }
+
+    /// Name of an event the UI listens to for this account.
+    fn event(self, name: &str) -> String {
+        let prefix = match self {
+            Kind::Personal => "wa",
+            Kind::Business => "wab",
+        };
+        format!("{prefix}://{name}")
+    }
+}
+
+/// Both WhatsApp accounts. A command serves the business one when the UI
+/// names it in the [`ACCOUNT_HEADER`].
+pub struct WaAccounts {
+    pub personal: Arc<WaManager>,
+    pub business: Arc<WaManager>,
+}
+
+impl WaAccounts {
+    pub fn all(&self) -> [&Arc<WaManager>; 2] {
+        [&self.personal, &self.business]
+    }
+
+    /// The account whose stickers the other networks use: the personal one,
+    /// or the business one when only it is linked.
+    pub fn stickers(&self) -> &Arc<WaManager> {
+        if !self.personal.is_linked() && self.business.is_linked() { &self.business } else { &self.personal }
+    }
+}
+
+pub const ACCOUNT_HEADER: &str = "x-wa-account";
+
+/// A file's download parameters, with the full URL of WhatsApp's static host
+/// when the file is there rather than on the CDN.
+struct StaticUrl {
+    params: DownloadParams,
+    url: Option<String>,
+}
+
+impl whatsapp_rust::download::Downloadable for StaticUrl {
+    fn direct_path(&self) -> Option<&str> {
+        self.params.direct_path()
+    }
+    fn media_key(&self) -> Option<&[u8]> {
+        self.params.media_key()
+    }
+    fn file_enc_sha256(&self) -> Option<&[u8]> {
+        self.params.file_enc_sha256()
+    }
+    fn file_sha256(&self) -> Option<&[u8]> {
+        self.params.file_sha256()
+    }
+    fn file_length(&self) -> Option<u64> {
+        self.params.file_length()
+    }
+    fn app_info(&self) -> MediaType {
+        self.params.app_info()
+    }
+    fn static_url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+}
+
 pub struct WaManager {
     app: AppHandle,
+    kind: Kind,
     dir: PathBuf,
     status: Mutex<WaStatus>,
     store: Mutex<ChatStore>,
@@ -133,6 +232,10 @@ pub struct WaManager {
     /// Wakes the refresh / save loop, which otherwise sleeps.
     wake: tokio::sync::Notify,
     avatars_running: AtomicBool,
+    /// Pictures replaced or removed in the last avatar sync. They are deleted
+    /// when the next one starts, once the window has the new names, so it
+    /// never asks for a file that is already gone.
+    retired_avatars: Mutex<Vec<PathBuf>>,
     /// Messages each chat got from the phone on request, since last looked at.
     on_demand: Mutex<HashMap<String, u32>>,
     /// Rung when the phone answers a request for older messages.
@@ -149,10 +252,23 @@ pub struct WaManager {
     /// What the server was last told: 0 nothing since connecting, 1 offline, 2 online.
     announced: std::sync::atomic::AtomicU8,
     /// Recent and favorite stickers, sticker packs and recent GIFs.
-    stickers: Mutex<stickers::Library>,
+    /// The app's sticker library, shared by both accounts.
+    stickers: Arc<crate::stickers::Central>,
     /// WhatsApp's sticker store's list of packs, and when it was fetched.
     sticker_store: tokio::sync::Mutex<Option<(Instant, Vec<whatsapp_rust::sticker_pack::StickerPack>)>>,
+    /// When each store pack was last fetched again for stickers whose
+    /// address expired; held while one is, so a panel full of them asks once.
+    pack_refreshes: tokio::sync::Mutex<HashMap<String, Instant>>,
+    /// Expired files the phone did not send again, by message id, and when it
+    /// last failed: not asked for again for a while.
+    reupload_failed: Mutex<HashMap<String, Instant>>,
+    /// Re-upload requests to the phone at once: an old chat full of expired
+    /// photos would otherwise ask for all of them together.
+    reuploads: tokio::sync::Semaphore,
 }
+
+/// How long a file the phone did not send again is left alone before asking again.
+pub(super) const REUPLOAD_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How long the window can be out of focus before we show as offline, so
 /// a menu or a quick switch doesn't flicker it.
@@ -161,12 +277,12 @@ const AWAY_AFTER: Duration = Duration::from_secs(10);
 /// Someone typing or recording in a chat, or stopping.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct TypingDto {
-    chat_id: String,
+pub(crate) struct TypingDto {
+    pub(crate) chat_id: String,
     /// Who, in a group.
-    who: Option<String>,
-    recording: bool,
-    active: bool,
+    pub(crate) who: Option<String>,
+    pub(crate) recording: bool,
+    pub(crate) active: bool,
 }
 
 /// Whether someone is online, or when they last were.
@@ -189,11 +305,12 @@ pub struct PrivacyDto {
 }
 
 impl WaManager {
-    pub fn new(app: AppHandle, dir: PathBuf) -> std::io::Result<Arc<Self>> {
+    pub fn new(app: AppHandle, data: &std::path::Path, kind: Kind, stickers: Arc<crate::stickers::Central>) -> std::io::Result<Arc<Self>> {
+        let dir = kind.dir(data);
         secure_dir(&dir)?;
         let linked = dir.join(LINKED_MARKER).exists();
         let history = History::new(&dir, "whatsapp history", CACHE_FILE);
-        let store = if linked {
+        let mut store = if linked {
             history
                 .load()
                 .unwrap_or_else(|| {
@@ -206,8 +323,10 @@ impl WaManager {
         } else {
             ChatStore::default()
         };
+        store.set_official_name(kind.official_name());
         Ok(Arc::new(Self {
             app,
+            kind,
             status: Mutex::new(WaStatus::idle(linked)),
             store: Mutex::new(store),
             history,
@@ -217,6 +336,7 @@ impl WaManager {
             save_dirty: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             avatars_running: AtomicBool::new(false),
+            retired_avatars: Mutex::new(Vec::new()),
             on_demand: Mutex::new(HashMap::new()),
             on_demand_answered: tokio::sync::Notify::new(),
             backfill_for: AtomicU64::new(u64::MAX),
@@ -224,8 +344,11 @@ impl WaManager {
             backfill_wake: tokio::sync::Notify::new(),
             active: AtomicBool::new(false),
             announced: std::sync::atomic::AtomicU8::new(0),
-            stickers: Mutex::new(if linked { stickers::Library::load(&dir) } else { stickers::Library::default() }),
+            stickers,
             sticker_store: tokio::sync::Mutex::new(None),
+            pack_refreshes: tokio::sync::Mutex::new(HashMap::new()),
+            reupload_failed: Mutex::new(HashMap::new()),
+            reuploads: tokio::sync::Semaphore::new(3),
             dir,
         }))
     }
@@ -242,7 +365,7 @@ impl WaManager {
                 loop {
                     tokio::time::sleep(Duration::from_millis(350)).await;
                     if mgr.chats_dirty.swap(false, Ordering::AcqRel) {
-                        let _ = mgr.app.emit("wa://chats", ());
+                        mgr.emit("chats", ());
                         crate::tray::refresh(&mgr.app);
                     }
                     if !mgr.save_dirty.load(Ordering::Acquire) {
@@ -278,6 +401,11 @@ impl WaManager {
         lock(&self.status).clone()
     }
 
+    /// Sends an event to the UI, named for this account.
+    fn emit<S: Serialize + Clone>(&self, name: &str, payload: S) {
+        let _ = self.app.emit(&self.kind.event(name), payload);
+    }
+
     fn set_status(&self, f: impl FnOnce(&mut WaStatus)) {
         let snapshot = {
             let mut status = lock(&self.status);
@@ -285,7 +413,7 @@ impl WaManager {
             status.seq += 1;
             status.clone()
         };
-        let _ = self.app.emit("wa://status", snapshot);
+        self.emit("status", snapshot);
     }
 
     fn fail(&self, error: String) {
@@ -301,6 +429,12 @@ impl WaManager {
         self.chats_dirty.store(true, Ordering::Release);
         self.save_dirty.store(true, Ordering::Release);
         self.wake.notify_one();
+    }
+
+    /// Ends the connection before the app quits, so nothing arrives (and
+    /// gets confirmed to WhatsApp) after the last save.
+    pub async fn stop_for_exit(&self) {
+        self.stop_bot().await;
     }
 
     pub fn save_now(&self) {
@@ -347,12 +481,13 @@ impl WaManager {
         let client = self.connected_client().await?;
         let jid: Jid = chat_id.parse().map_err(|e| format!("Invalid chat {chat_id}: {e}"))?;
         let target = lock(&self.store).reaction_target(chat_id, message_id).ok_or("That message is gone.")?;
-        let key = wa::MessageKey {
-            remote_jid: Some(chat_id.to_string()),
-            from_me: Some(target.from_me),
-            id: Some(message_id.to_string()),
-            participant: target.author.filter(|_| chat_id.ends_with("@g.us") && !target.from_me),
-            ..Default::default()
+        let key = {
+            let mut key = wa::MessageKey::default();
+            key.remote_jid = Some(chat_id.to_string());
+            key.from_me = Some(target.from_me);
+            key.id = Some(message_id.to_string());
+            key.participant = target.author.filter(|_| chat_id.ends_with("@g.us") && !target.from_me);
+            key
         };
         let at_ms = now_ms();
         let until_ms = match secs {
@@ -362,11 +497,11 @@ impl WaManager {
                     86_401..=604_800 => PinDuration::Days7,
                     _ => PinDuration::Days30,
                 };
-                client.pin_message(jid, key, duration).await.map_err(|e| format!("The message was not pinned: {e}"))?;
+                client.pin_message_raw(jid, key, duration).await.map_err(|e| format!("The message was not pinned: {e}"))?;
                 Some(at_ms + secs as i64 * 1000)
             }
             None => {
-                client.unpin_message(jid, key).await.map_err(|e| format!("The message was not unpinned: {e}"))?;
+                client.unpin_message_raw(jid, key).await.map_err(|e| format!("The message was not unpinned: {e}"))?;
                 None
             }
         };
@@ -375,7 +510,7 @@ impl WaManager {
             store.set_message_pin(chat_id, message_id, at_ms, until_ms, None);
             store.chat_key(chat_id)
         };
-        let _ = self.app.emit("wa://pins", chat);
+        self.emit("pins", chat);
         self.mark_dirty();
         Ok(())
     }
@@ -428,6 +563,7 @@ impl WaManager {
         let mut store = ChatStore::default();
         store.set_chat_state_synced(false);
         store.set_lists_synced(false);
+        store.set_official_name(self.kind.official_name());
         *lock(&self.store) = store;
         self.save_dirty.store(false, Ordering::Release);
         self.chats_dirty.store(true, Ordering::Release);
@@ -460,18 +596,20 @@ impl WaManager {
                 .await
                 .map_err(|e| e.to_string())??;
         }
-        let config = whatsapp_rust::store::SqliteStoreConfig::default()
+        let config = whatsapp_rust::store::SqliteDatabaseConfig::default()
             .with_connection_init(move |conn| crate::sqlcipher::unlock(conn, &key));
-        let backend = SqliteStore::with_config(&session.to_string_lossy(), config)
+        // One account, device 1, as the store has always been opened.
+        let backend = whatsapp_rust::store::SqliteDatabase::open(&session.to_string_lossy(), config)
             .await
-            .map_err(|e| format!("Could not open the WhatsApp session store: {e}"))?;
+            .map_err(|e| format!("Could not open the WhatsApp session store: {e}"))?
+            .store(1);
 
         let mgr = self.clone();
         let bot = Bot::builder()
             .with_backend(backend)
             .with_device_props(
                 DevicePropsOverride::new()
-                    .with_os("Omega Zap")
+                    .with_os(self.app.state::<crate::device_name::DeviceName>().full())
                     .with_platform_type(wa::device_props::PlatformType::CHROME),
             )
             .with_event_delivery(EventDelivery::Ordered { capacity: 8192 })
@@ -650,11 +788,12 @@ impl WaManager {
             (Some(sender), _) => sender.clone(),
             (None, _) => chat_id.to_string(),
         };
-        let context = wa::ContextInfo {
-            stanza_id: Some(id.to_string()),
-            participant: Some(sender.clone()),
-            quoted_message: MessageField::some(wa::Message::text(source.text.clone())),
-            ..Default::default()
+        let context = {
+            let mut context = wa::ContextInfo::default();
+            context.stanza_id = Some(id.to_string());
+            context.participant = Some(sender.clone());
+            context.quoted_message = MessageField::some(wa::Message::text(source.text.clone()));
+            context
         };
         Ok(Some((context, ReplyRef { author_jid: Some(sender), id: Some(id.to_string()), text: source.text })))
     }
@@ -671,9 +810,12 @@ impl WaManager {
             reactions: Vec::new(),
             wire: None,
             read_by: Vec::new(),
+            receipts: Vec::new(),
             starred: false,
             deleted: None,
             edited_ms: None,
+            expires_in: None,
+            expires_at_ms: None,
         };
         let incoming = store::Incoming {
             chat: chat_id.to_string(),
@@ -697,6 +839,8 @@ impl WaManager {
         reply_to: Option<&str>,
         link: Option<OutgoingLink>,
         forwarded: u32,
+        mentions: &[String],
+        everyone: bool,
     ) -> Result<MessageDto, String> {
         let text = text.trim();
         if text.is_empty() {
@@ -704,14 +848,21 @@ impl WaManager {
         }
         let client = self.connected_client().await?;
         let jid: Jid = chat_id.parse().map_err(|e| format!("Invalid chat {chat_id}: {e}"))?;
+        let (text, mentioned) = mentioning(&client, &jid, text, mentions).await;
+        let text = text.as_str();
         let (context, quoted) = self.quote(chat_id, reply_to)?.unzip();
-        let context = forwarding(context, forwarded);
+        let everyone = everyone && mentions_everyone(text);
+        let context = with_mentions(forwarding(context, forwarded), mentioned, everyone);
         let (outgoing, card) = match link.filter(|l| text.contains(&l.url)) {
             Some(link) => {
                 let (ext, card) = self.link_message(&client, text, link).await;
                 let mut ext = ext;
                 ext.context_info = context.map(MessageField::some).unwrap_or_default();
-                (wa::Message { extended_text_message: MessageField::some(ext), ..Default::default() }, Some(card))
+                ({
+                    let mut message = wa::Message::default();
+                    message.extended_text_message = MessageField::some(ext);
+                    message
+                }, Some(card))
             }
             None => match context {
                 Some(context) => (wa::Message::text_with_context(text, context), None),
@@ -725,7 +876,8 @@ impl WaManager {
         let mut content = Content::text(text, quoted);
         content.link = card;
         content.forwarded = forwarded;
-        self.store_sent(chat_id, sent.message_id, content)
+        content.mentions_all = everyone;
+        self.store_sent(chat_id, sent.message_id.into_string(), content)
     }
 
     /// A text with its link card, as WhatsApp's apps send it: the small
@@ -738,13 +890,14 @@ impl WaManager {
         link: OutgoingLink,
     ) -> (wa::message::ExtendedTextMessage, LinkPreview) {
         let thumbnail = OutgoingLink::decoded(&link.thumbnail);
-        let mut ext = wa::message::ExtendedTextMessage {
-            text: Some(text.to_string()),
-            matched_text: Some(link.url.clone()),
-            title: link.title.clone(),
-            description: link.description.clone(),
-            jpeg_thumbnail: thumbnail.clone(),
-            ..Default::default()
+        let mut ext = {
+            let mut ext = wa::message::ExtendedTextMessage::default();
+            ext.text = Some(text.to_string());
+            ext.matched_text = Some(link.url.clone());
+            ext.title = link.title.clone();
+            ext.description = link.description.clone();
+            ext.jpeg_thumbnail = thumbnail.clone();
+            ext
         };
         let mut large = None;
         if let Some(image) = OutgoingLink::decoded(&link.image) {
@@ -815,82 +968,97 @@ impl WaManager {
             }
         };
 
-        let caption = file.caption();
+        let (caption, mentioned) = match file.caption() {
+            Some(caption) => {
+                let (caption, mentioned) = mentioning(&client, &jid, &caption, &file.mentions).await;
+                (Some(caption), mentioned)
+            }
+            None => (None, Vec::new()),
+        };
         let thumbnail = file.thumbnail.as_deref().and_then(|t| BASE64.decode(t).ok());
-        let context_info = forwarding(context, file.forwarded).map(MessageField::some).unwrap_or_default();
+        let everyone = file.mention_all && caption.as_deref().is_some_and(mentions_everyone);
+        let context_info = with_mentions(forwarding(context, file.forwarded), mentioned, everyone)
+            .map(MessageField::some)
+            .unwrap_or_default();
         let mut outgoing = wa::Message::default();
         match media_type {
             MediaType::Image => {
-                outgoing.image_message = MessageField::some(wa::message::ImageMessage {
-                    url: Some(upload.url.clone()),
-                    direct_path: Some(upload.direct_path.clone()),
-                    media_key: Some(upload.media_key.to_vec()),
-                    file_sha256: Some(upload.file_sha256.to_vec()),
-                    file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
-                    file_length: Some(upload.file_length),
-                    media_key_timestamp: Some(upload.media_key_timestamp),
-                    mimetype: Some(mime.clone()),
-                    caption,
-                    width: file.width,
-                    height: file.height,
-                    jpeg_thumbnail: thumbnail,
-                    context_info,
-                    ..Default::default()
+                outgoing.image_message = MessageField::some({
+                    let mut image = wa::message::ImageMessage::default();
+                    image.url = Some(upload.url.clone());
+                    image.direct_path = Some(upload.direct_path.clone());
+                    image.media_key = Some(upload.media_key.to_vec());
+                    image.file_sha256 = Some(upload.file_sha256.to_vec());
+                    image.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                    image.file_length = Some(upload.file_length);
+                    image.media_key_timestamp = Some(upload.media_key_timestamp);
+                    image.mimetype = Some(mime.clone());
+                    image.caption = caption;
+                    image.width = file.width;
+                    image.height = file.height;
+                    image.jpeg_thumbnail = thumbnail;
+                    image.context_info = context_info;
+                    image
                 })
             }
             MediaType::Video => {
-                outgoing.video_message = MessageField::some(wa::message::VideoMessage {
-                    url: Some(upload.url.clone()),
-                    direct_path: Some(upload.direct_path.clone()),
-                    media_key: Some(upload.media_key.to_vec()),
-                    file_sha256: Some(upload.file_sha256.to_vec()),
-                    file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
-                    file_length: Some(upload.file_length),
-                    media_key_timestamp: Some(upload.media_key_timestamp),
-                    streaming_sidecar: upload.streaming_sidecar.clone(),
-                    mimetype: Some(mime.clone()),
-                    caption,
-                    seconds: file.seconds,
-                    width: file.width,
-                    height: file.height,
-                    jpeg_thumbnail: thumbnail,
-                    context_info,
-                    ..Default::default()
+                outgoing.video_message = MessageField::some({
+                    let mut video = wa::message::VideoMessage::default();
+                    video.url = Some(upload.url.clone());
+                    video.direct_path = Some(upload.direct_path.clone());
+                    video.media_key = Some(upload.media_key.to_vec());
+                    video.file_sha256 = Some(upload.file_sha256.to_vec());
+                    video.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                    video.file_length = Some(upload.file_length);
+                    video.media_key_timestamp = Some(upload.media_key_timestamp);
+                    video.streaming_sidecar = upload.streaming_sidecar.clone();
+                    video.mimetype = Some(mime.clone());
+                    video.caption = caption;
+                    video.seconds = file.seconds;
+                    video.width = file.width;
+                    video.height = file.height;
+                    video.jpeg_thumbnail = thumbnail;
+                    video.context_info = context_info;
+                    video
                 })
             }
             MediaType::Audio => {
-                outgoing.audio_message = MessageField::some(wa::message::AudioMessage {
-                    url: Some(upload.url.clone()),
-                    direct_path: Some(upload.direct_path.clone()),
-                    media_key: Some(upload.media_key.to_vec()),
-                    file_sha256: Some(upload.file_sha256.to_vec()),
-                    file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
-                    file_length: Some(upload.file_length),
-                    media_key_timestamp: Some(upload.media_key_timestamp),
-                    streaming_sidecar: upload.streaming_sidecar.clone(),
-                    mimetype: Some(mime.clone()),
-                    seconds: file.seconds,
-                    ptt: Some(false),
-                    context_info,
-                    ..Default::default()
+                outgoing.audio_message = MessageField::some({
+                    let mut audio = wa::message::AudioMessage::default();
+                    audio.url = Some(upload.url.clone());
+                    audio.direct_path = Some(upload.direct_path.clone());
+                    audio.media_key = Some(upload.media_key.to_vec());
+                    audio.file_sha256 = Some(upload.file_sha256.to_vec());
+                    audio.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                    audio.file_length = Some(upload.file_length);
+                    audio.media_key_timestamp = Some(upload.media_key_timestamp);
+                    audio.streaming_sidecar = upload.streaming_sidecar.clone();
+                    // A voice message keeps its codec, as the phone sends it.
+                    audio.mimetype = Some(if file.voice { file.mime.clone() } else { mime.clone() });
+                    audio.seconds = file.seconds;
+                    audio.ptt = Some(file.voice);
+                    audio.waveform = (file.voice && !file.waveform.is_empty()).then(|| file.waveform.clone());
+                    audio.context_info = context_info;
+                    audio
                 })
             }
             _ => {
-                outgoing.document_message = MessageField::some(wa::message::DocumentMessage {
-                    url: Some(upload.url.clone()),
-                    direct_path: Some(upload.direct_path.clone()),
-                    media_key: Some(upload.media_key.to_vec()),
-                    file_sha256: Some(upload.file_sha256.to_vec()),
-                    file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
-                    file_length: Some(upload.file_length),
-                    media_key_timestamp: Some(upload.media_key_timestamp),
-                    mimetype: Some(if mime.is_empty() { "application/octet-stream".into() } else { mime.clone() }),
-                    file_name: Some(file.name.clone()),
-                    title: Some(file.name.clone()),
-                    caption,
-                    jpeg_thumbnail: thumbnail,
-                    context_info,
-                    ..Default::default()
+                outgoing.document_message = MessageField::some({
+                    let mut document = wa::message::DocumentMessage::default();
+                    document.url = Some(upload.url.clone());
+                    document.direct_path = Some(upload.direct_path.clone());
+                    document.media_key = Some(upload.media_key.to_vec());
+                    document.file_sha256 = Some(upload.file_sha256.to_vec());
+                    document.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                    document.file_length = Some(upload.file_length);
+                    document.media_key_timestamp = Some(upload.media_key_timestamp);
+                    document.mimetype = Some(if mime.is_empty() { "application/octet-stream".into() } else { mime.clone() });
+                    document.file_name = Some(file.name.clone());
+                    document.title = Some(file.name.clone());
+                    document.caption = caption;
+                    document.jpeg_thumbnail = thumbnail;
+                    document.context_info = context_info;
+                    document
                 })
             }
         }
@@ -916,7 +1084,7 @@ impl WaManager {
         } else {
             let _ = fs::remove_file(&staged);
         }
-        self.store_sent(chat_id, sent.message_id, content)
+        self.store_sent(chat_id, sent.message_id.into_string(), content)
     }
 
     /// Downloads and decrypts a file into `dir_name` under `prefix` and its
@@ -941,6 +1109,7 @@ impl WaManager {
             .client()
             .await
             .ok_or("WhatsApp is not connected.")?;
+        let static_url = file.path.starts_with("https://").then(|| file.path.clone());
         let params = DownloadParams::encrypted(
             file.path,
             &decode(&file.key)?,
@@ -948,7 +1117,11 @@ impl WaManager {
             &decode(&file.enc_sha256)?,
             file.size,
             media_type,
-        );
+        )
+        .map_err(|e| format!("Bad file reference: {e}"))?;
+        // WhatsApp's own messages keep their file on its static host, at a
+        // full URL, encrypted as any other.
+        let params = StaticUrl { params, url: static_url };
         // The folder first, so a document's own folder is not what creates it
         // with the default permissions.
         for dir in [self.dir.join(dir_name), path.parent().unwrap_or(&self.dir).to_path_buf()] {
@@ -967,11 +1140,14 @@ impl WaManager {
         // Encrypted as it streams in; nothing plain reaches the disk.
         let sink = crate::vault::Writer::create(crate::vault::get(), &partial)
             .map_err(|e| format!("could not save {name}: {e}"))?;
-        let sink = match client.download_from_params_to_writer(&params, sink).await {
+        let sink = match client.download_to_writer(&params, sink).await {
             Ok(sink) => sink,
             Err(e) => {
                 let _ = fs::remove_file(&partial);
-                let rejected = matches!(e.http_status(), Some(401 | 403 | 404 | 410));
+                // Every host served bytes that fail the file's MAC or hash:
+                // an expired address the CDN answers with something else.
+                let rejected = matches!(e.http_status(), Some(401 | 403 | 404 | 410))
+                    || e.sources().any(|cause| cause.is::<MediaDecryptionError>());
                 let message = format!("Could not download the file: {e}");
                 return Err(if rejected { CdnError::Rejected(message) } else { CdnError::Failed(message) });
             }
@@ -1001,10 +1177,20 @@ impl WaManager {
             // WhatsApp drops media from its CDN after a few weeks; the sender's
             // phone can upload it again if it still has the file.
             Err(CdnError::Rejected(_)) => {
-                let path = self
-                    .reupload_media(chat_id, message_id, &file)
-                    .await
-                    .inspect_err(|e| log::warn!("whatsapp: file {message_id} expired and was not re-uploaded: {e}"))?;
+                let failed_lately = lock(&self.reupload_failed)
+                    .get(message_id)
+                    .is_some_and(|at| at.elapsed() < REUPLOAD_RETRY_AFTER);
+                if failed_lately {
+                    return Err("The file expired and the phone did not send it again.".into());
+                }
+                let path = {
+                    let _turn = self.reuploads.acquire().await.map_err(|e| e.to_string())?;
+                    self.reupload_media(chat_id, message_id, &file).await
+                }
+                .inspect_err(|e| {
+                    lock(&self.reupload_failed).insert(message_id.to_string(), Instant::now());
+                    log::warn!("whatsapp: file {message_id} expired and was not re-uploaded: {e}");
+                })?;
                 lock(&self.store).set_wa_media_path(chat_id, message_id, &path);
                 self.mark_dirty();
                 Ok(self.fetch_cdn(CdnRef { path, ..file }, MEDIA_DIR, "wa", media_type).await?)
@@ -1029,6 +1215,13 @@ impl WaManager {
             .map_err(|e| format!("The file could not be opened: {e}"))
     }
 
+    /// Downloads a message's file if needed and saves a copy in `dir` or the
+    /// Downloads folder, returning where it went.
+    pub async fn save_media(&self, chat_id: &str, message_id: &str, dir: Option<&str>) -> Result<String, String> {
+        let name = self.fetch_media(chat_id, message_id).await?;
+        crate::account::save_to_downloads(&self.app, &self.dir.join(MEDIA_DIR).join(&name), dir)
+    }
+
     /// Asks the phone that sent a message to put its file back on the CDN,
     /// returning the new path.
     async fn reupload_media(&self, chat_id: &str, message_id: &str, file: &CdnRef) -> Result<String, String> {
@@ -1036,17 +1229,17 @@ impl WaManager {
         let (sender, from_me) = lock(&self.store).star_target(chat_id, message_id).ok_or("That message is gone.")?;
         let chat: Jid = chat_id.parse().map_err(|e| format!("Invalid chat {chat_id}: {e}"))?;
         let sender = sender.and_then(|s| s.parse::<Jid>().ok());
-        let media_key = BASE64.decode(&file.key).map_err(|e| format!("Bad file reference: {e}"))?;
+        let media_key: [u8; 32] = BASE64
+            .decode(&file.key)
+            .ok()
+            .and_then(|key| key.try_into().ok())
+            .ok_or("Bad file reference.")?;
         let participant = sender.filter(|_| !from_me && (chat_id.ends_with("@g.us") || chat_id == "status@broadcast"));
+        let id = MessageId::new(message_id).map_err(|e| format!("Bad message: {e}"))?;
+        let target = MessageRef::new(&chat, id, participant.as_ref(), from_me).map_err(|e| format!("Bad message: {e}"))?;
         let result = client
             .media_reupload()
-            .request(&MediaReuploadRequest {
-                msg_id: message_id,
-                chat_jid: &chat,
-                media_key: &media_key,
-                is_from_me: from_me,
-                participant: participant.as_ref(),
-            })
+            .request(&MediaReuploadRequest { target, media_key: &media_key })
             .await
             .map_err(|e| format!("The phone did not send the file again: {e}"))?;
         match result {
@@ -1082,21 +1275,22 @@ impl WaManager {
             )
         };
         let remove = target.mine.as_deref() == Some(emoji);
-        let key = wa::MessageKey {
-            remote_jid: Some(chat_id.to_string()),
-            from_me: Some(target.from_me),
-            id: Some(message_id.to_string()),
+        let key = {
+            let mut key = wa::MessageKey::default();
+            key.remote_jid = Some(chat_id.to_string());
+            key.from_me = Some(target.from_me);
+            key.id = Some(message_id.to_string());
             // Groups need the original sender to attribute the reaction.
-            participant: target.author.filter(|_| chat_id.ends_with("@g.us") && !target.from_me),
-            ..Default::default()
+            key.participant = target.author.filter(|_| chat_id.ends_with("@g.us") && !target.from_me);
+            key
         };
         // An empty emoji is how WhatsApp removes a reaction.
         client
-            .send_reaction(jid, key, if remove { "" } else { emoji })
+            .send_reaction_raw(jid, key, if remove { "" } else { emoji })
             .await
             .map_err(|e| format!("The reaction was not sent: {e}"))?;
         let dto = lock(&self.store)
-            .set_reaction(chat_id, message_id, &me, (!remove).then_some(emoji))
+            .set_reaction(chat_id, message_id, &me, (!remove).then_some(emoji), Some(now_ms()))
             .ok_or("That message is gone.")?;
         self.mark_dirty();
         Ok(dto)
@@ -1105,7 +1299,9 @@ impl WaManager {
     /// Opens a vote on a poll with the poll's secret and records it.
     /// Returns the poll's message when it changed.
     async fn open_vote(&self, client: &Client, chat: &str, voter: &str, vote: convert::SealedVote) -> Option<MessageDto> {
-        let Some((options, _, secret, _)) = lock(&self.store).poll_of(chat, &vote.target) else {
+        // The poll's author as kept here: the vote's own key says `from_me` from
+        // the voter's side, so someone voting on their own poll would read as us.
+        let Some((options, _, secret, creator)) = lock(&self.store).poll_of(chat, &vote.target) else {
             log::info!("whatsapp: a vote on a poll not kept here was skipped");
             return None;
         };
@@ -1113,13 +1309,13 @@ impl WaManager {
             log::info!("whatsapp: a vote on a poll without its secret was skipped");
             return None;
         };
-        let creator = match &vote.creator {
+        let creator = match &creator {
             Some(creator) => creator.parse::<Jid>().ok()?,
             None => client.pn()?.to_non_ad(),
         };
         let voter_jid: Jid = voter.parse().ok()?;
         let ciphertext = whatsapp_rust::wacore::poll::PollVoteCiphertext { enc_payload: &vote.payload, enc_iv: &vote.iv };
-        let hashes = match client.polls().decrypt_vote(ciphertext, &secret, &vote.target, &creator, &voter_jid).await {
+        let hashes = match client.polls().decrypt_vote_raw(ciphertext, &secret, &vote.target, &creator, &voter_jid).await {
             Ok(hashes) => hashes,
             Err(e) => {
                 log::warn!("whatsapp: a poll vote could not be opened: {e}");
@@ -1149,7 +1345,7 @@ impl WaManager {
         let chat: Jid = chat_id.parse().map_err(|e| format!("Invalid chat {chat_id}: {e}"))?;
         client
             .polls()
-            .vote(chat, message_id, &creator, &secret, &names)
+            .vote_raw(chat, message_id, &creator, &secret, &names)
             .await
             .map_err(|e| format!("The vote was not sent: {e}"))?;
         let mut store = lock(&self.store);
@@ -1173,8 +1369,10 @@ impl WaManager {
         }
         let client = self.connected_client().await?;
         let jid: Jid = chat_id.parse().map_err(|e| format!("Invalid chat {chat_id}: {e}"))?;
+        let id = MessageId::new(message_id).map_err(|e| format!("The message was not edited: {e}"))?;
+        let target = MessageRef::new(&jid, id, None, true).map_err(|e| format!("The message was not edited: {e}"))?;
         client
-            .edit_message(jid, message_id, wa::Message::text(text))
+            .edit_message(EditRequest::new(target, wa::Message::text(text)))
             .await
             .map_err(|e| format!("The message was not edited: {e}"))?;
         let dto = lock(&self.store).edit_message(chat_id, message_id, None, Content::text(text, None), store::now_ms());
@@ -1199,16 +1397,19 @@ impl WaManager {
                 return Err("Only your own messages can be deleted for everyone.".into());
             }
             client
-                .revoke_message(jid, message_id, RevokeType::Sender)
+                .revoke_message_raw(&jid, message_id, RevokeType::Sender)
                 .await
                 .map_err(|e| format!("The message was not deleted: {e}"))?;
         } else {
             let participant = sender
                 .filter(|_| chat_id.ends_with("@g.us") && !from_me)
                 .and_then(|s| s.parse::<Jid>().ok());
+            let id = MessageId::new(message_id).map_err(|e| format!("The message was not deleted: {e}"))?;
+            let target =
+                MessageRef::new(&jid, id, participant.as_ref(), from_me).map_err(|e| format!("The message was not deleted: {e}"))?;
             client
                 .chat_actions()
-                .delete_message_for_me(&jid, participant.as_ref(), message_id, from_me, true, Some(ts / 1000))
+                .delete_message_for_me(&target, true, Some(ts / 1000))
                 .await
                 .map_err(|e| format!("The message was not deleted: {e}"))?;
         }
@@ -1227,8 +1428,10 @@ impl WaManager {
     }
 
     pub fn search(&self, query: &str, chat: Option<&str>) -> Vec<StarredDto> {
-        let saved = self.history.search(query, chat, crate::store::SEARCH_LIMIT);
-        lock(&self.store).search(query, chat, crate::store::SEARCH_LIMIT, saved)
+        let limit = if chat.is_some() { crate::store::CHAT_SEARCH_LIMIT } else { crate::store::SEARCH_LIMIT };
+        let terms = lock(&self.store).search_terms(query);
+        let saved = self.history.search(&terms, chat, limit);
+        lock(&self.store).search(query, chat, limit, saved)
     }
 
     pub fn contacts(&self) -> Vec<ContactDto> {
@@ -1283,6 +1486,13 @@ impl WaManager {
         let Some(client) = self.client().await else {
             return;
         };
+        // Offline meanwhile: the next connection announces it. Right after
+        // linking, the name the server needs for presence is still on its way;
+        // its arrival announces again.
+        if !client.is_socket_connected() || !client.is_logged_in() || client.push_name().is_empty() {
+            self.announced.store(0, Ordering::Release);
+            return;
+        }
         let active = self.active.load(Ordering::Acquire);
         if self.announced.swap(if active { 2 } else { 1 }, Ordering::AcqRel) == if active { 2 } else { 1 } {
             return;
@@ -1297,9 +1507,9 @@ impl WaManager {
     /// Tells the chat we are typing, recording, or have stopped.
     pub async fn set_typing(&self, chat_id: &str, state: &str) -> Result<(), String> {
         let state = match state {
-            "typing" => ChatStateType::Composing,
-            "recording" => ChatStateType::Recording,
-            _ => ChatStateType::Paused,
+            "typing" => ChatActivity::Typing,
+            "recording" => ChatActivity::RecordingAudio,
+            _ => ChatActivity::Idle,
         };
         let client = self.connected_client().await?;
         let jid: Jid = chat_id.parse().map_err(|e| format!("Not a chat: {e}"))?;
@@ -1371,7 +1581,7 @@ impl WaManager {
         let last = lock(&self.store).last_message_key(chat_id)?;
         let chat: Jid = last.chat.parse().ok()?;
         let sender = last.sender.and_then(|s| s.parse::<Jid>().ok());
-        let key = message_key(last.id, &chat, last.from_me, sender.as_ref());
+        let key = MessageRef::new(&chat, MessageId::new(last.id).ok()?, sender.as_ref(), last.from_me).ok()?;
         Some(message_range(last.ts_s, None, vec![(key, last.ts_s)]))
     }
 
@@ -1409,7 +1619,7 @@ impl WaManager {
     /// Tells the UI a chat lost its messages, so an open one shows it.
     fn chat_emptied(&self, chat_id: &str) {
         let chat = lock(&self.store).chat_key(chat_id);
-        let _ = self.app.emit("wa://cleared", chat);
+        self.emit("cleared", chat);
         self.mark_dirty();
     }
 
@@ -1453,6 +1663,11 @@ impl WaManager {
         lock(&self.store).group_info(id)
     }
 
+    /// Who got and read a message of ours, and when.
+    pub fn message_info(&self, chat_id: &str, message_id: &str) -> Option<store::MessageInfoDto> {
+        lock(&self.store).message_info(chat_id, message_id)
+    }
+
     /// A group's info fresh from the network: members and their roles,
     /// description, and its picture at full size.
     pub async fn group_details(&self, id: &str) -> Result<store::GroupInfoDto, String> {
@@ -1471,6 +1686,37 @@ impl WaManager {
         }
         self.mark_dirty();
         Ok(self.group_info(id))
+    }
+
+    /// Makes a group with us as its admin and the people picked in it, and
+    /// lists it at the top. Says who could not be added: their privacy
+    /// settings only let contacts add them, so they need an invite link.
+    pub async fn create_group(&self, name: &str, members: Vec<String>) -> Result<store::CreatedGroupDto, String> {
+        let client = self.connected_client().await?;
+        let name = name.trim();
+        let subject = GroupSubject::new(name).map_err(|e| format!("That name can't be used: {e}"))?;
+        let people: Vec<Jid> = members.iter().map(|m| m.parse::<Jid>()).collect::<Result<_, _>>().map_err(|e| format!("Not a person: {e}"))?;
+        let options = whatsapp_rust::wacore::iq::groups::GroupCreateOptions::builder()
+            .subject(subject.as_str())
+            .participants(people.into_iter().map(whatsapp_rust::wacore::iq::groups::GroupParticipantOptions::new).collect())
+            .build();
+        let groups = client.groups();
+        let mut metadata = groups.create_group(options).await.map_err(|e| format!("The group was not created: {e}"))?.metadata;
+        groups.resolve_participant_addresses(&mut metadata).await;
+        let id = metadata.id.to_non_ad_string();
+        let joined = members_of(&metadata);
+        let not_added = {
+            let mut store = lock(&self.store);
+            store.add_created_group(&id, name);
+            store.set_group_participants(&id, &joined);
+            store.set_group_facts(&id, facts_of(&metadata));
+            let in_it: std::collections::HashSet<String> =
+                joined.iter().flat_map(|m| [Some(&m.id), m.pn.as_ref(), m.lid.as_ref()]).flatten().map(|j| store.canonical(j)).collect();
+            members.iter().filter(|m| !in_it.contains(&store.canonical(m))).map(|m| store.display_name(m)).collect()
+        };
+        self.mark_dirty();
+        self.emit("chats", ());
+        Ok(store::CreatedGroupDto { id, not_added })
     }
 
     /// Leaves a group. Its chat stays, read-only, until it is deleted.
@@ -1568,7 +1814,11 @@ impl WaManager {
                 let mut store = lock(&mgr.store);
                 for group in groups {
                     let metadata = whatsapp_rust::features::GroupMetadata::from(group);
-                    store.set_group_participants(&metadata.id.to_non_ad_string(), &members_of(&metadata));
+                    let id = metadata.id.to_non_ad_string();
+                    if let Some(subject) = &metadata.subject {
+                        store.name_listed_group(&id, subject);
+                    }
+                    store.set_group_participants(&id, &members_of(&metadata));
                 }
                 store.set_participants_synced();
             }
@@ -1613,7 +1863,8 @@ impl WaManager {
         let known = lock(&self.store).full_picture(id).map(str::to_string);
         // The picture id is what follows the owner in the file name.
         let known_id = known.as_deref().and_then(|file| file.strip_suffix(".jpg")?.rsplit('-').next().map(str::to_string));
-        let lookup = client.contacts().lookup_profile_picture(jid, false, known_id.as_deref()).await.ok()?;
+        let request = ProfilePictureRequest::new(picture_target(jid), ProfilePictureType::Full).existing_id(known_id.as_deref());
+        let lookup = client.pictures().lookup(request).await.ok()?;
         let picture = match lookup {
             ProfilePictureLookup::Found(picture) => picture,
             ProfilePictureLookup::Unchanged => return known.filter(|file| dir.join(file).exists()),
@@ -1623,7 +1874,7 @@ impl WaManager {
         if dir.join(&file).exists() {
             return Some(file);
         }
-        let response = client.http_client.execute(HttpRequest::get(picture.url.as_str())).await.ok()?;
+        let response = client.http_client().execute(HttpRequest::get(picture.url.as_str())).await.ok()?;
         if response.status_code != 200 || response.body.is_empty() {
             return None;
         }
@@ -1653,16 +1904,22 @@ impl WaManager {
     pub async fn set_favorite(&self, chat_id: &str, favorite: bool) -> Result<(), String> {
         let client = self.connected_client().await?;
         let ids = lock(&self.store).favorites_with(chat_id, favorite);
-        let value = wa::SyncActionValue {
-            favorites_action: MessageField::some(FavoritesAction {
-                favorites: ids
+        let value = {
+            let mut value = wa::SyncActionValue::default();
+            value.favorites_action = MessageField::some({
+                let mut action = FavoritesAction::default();
+                action.favorites = ids
                     .into_iter()
-                    .map(|id| favorites_action::Favorite { id: Some(id), ..Default::default() })
-                    .collect(),
-                ..Default::default()
-            }),
-            timestamp: Some(now_ms()),
-            ..Default::default()
+                    .map(|id| {
+                        let mut entry = favorites_action::Favorite::default();
+                        entry.id = Some(id);
+                        entry
+                    })
+                    .collect();
+                action
+            });
+            value.timestamp = Some(now_ms());
+            value
         };
         // The phone keeps one list, so every change sends all of it.
         client
@@ -1704,18 +1961,20 @@ impl WaManager {
                 }
             }
         };
-        let value = wa::SyncActionValue {
-            label_edit_action: MessageField::some(LabelEditAction {
-                name: Some(name.to_string()),
-                color: Some(color),
-                deleted: Some(false),
-                order_index: Some(order),
-                is_active: Some(true),
-                r#type: Some(ListType::CUSTOM),
-                ..Default::default()
-            }),
-            timestamp: Some(now_ms()),
-            ..Default::default()
+        let value = {
+            let mut value = wa::SyncActionValue::default();
+            value.label_edit_action = MessageField::some({
+                let mut label = LabelEditAction::default();
+                label.name = Some(name.to_string());
+                label.color = Some(color);
+                label.deleted = Some(false);
+                label.order_index = Some(order);
+                label.is_active = Some(true);
+                label.r#type = Some(ListType::CUSTOM);
+                label
+            });
+            value.timestamp = Some(now_ms());
+            value
         };
         client
             .send_app_state_action(&schemas::LABEL_EDIT, &[id.as_str()], &value)
@@ -1768,12 +2027,10 @@ impl WaManager {
         let participant = sender
             .filter(|_| chat_id.ends_with("@g.us") && !from_me)
             .and_then(|s| s.parse::<Jid>().ok());
+        let id = MessageId::new(message_id).map_err(|e| format!("The star was not saved: {e}"))?;
+        let target = MessageRef::new(&jid, id, participant.as_ref(), from_me).map_err(|e| format!("The star was not saved: {e}"))?;
         let actions = client.chat_actions();
-        let sent = if starred {
-            actions.star_message(&jid, participant.as_ref(), message_id, from_me).await
-        } else {
-            actions.unstar_message(&jid, participant.as_ref(), message_id, from_me).await
-        };
+        let sent = if starred { actions.star_message(&target).await } else { actions.unstar_message(&target).await };
         sent.map_err(|e| format!("The star was not saved: {e}"))?;
         let dto = lock(&self.store)
             .set_starred(chat_id, message_id, starred)
@@ -1946,7 +2203,10 @@ impl WaManager {
         tauri::async_runtime::spawn(async move {
             let metadata = match client.groups().fetch_metadata(&group).await {
                 Ok(metadata) => metadata,
-                Err(e) => return log::warn!("whatsapp: group size lookup failed: {e}"),
+                Err(e) => {
+                    lock(&mgr.store).release_member_check(&group.to_non_ad_string());
+                    return log::warn!("whatsapp: group size lookup failed: {e}");
+                }
             };
             if mgr.generation.load(Ordering::SeqCst) != generation {
                 return;
@@ -1958,7 +2218,7 @@ impl WaManager {
                 store.set_group_members(&group.to_non_ad_string(), members.len() as u32)
             };
             for dto in changed {
-                let _ = mgr.app.emit("wa://message", dto);
+                mgr.emit("message", dto);
             }
             mgr.mark_dirty();
         });
@@ -1989,15 +2249,16 @@ impl WaManager {
         stored: Option<&str>,
     ) -> Result<Option<String>, String> {
         let on_disk = stored.filter(|id| dir.join(store::avatar_file(owner, id)).exists());
+        let request = ProfilePictureRequest::new(picture_target(jid), ProfilePictureType::Preview).existing_id(on_disk);
         let lookup = client
-            .contacts()
-            .lookup_profile_picture(jid, true, on_disk)
+            .pictures()
+            .lookup(request)
             .await
             .map_err(|e| format!("lookup stopped: {e}"))?;
         match lookup {
             ProfilePictureLookup::Found(picture) => {
                 let response = client
-                    .http_client
+                    .http_client()
                     .execute(HttpRequest::get(picture.url.as_str()))
                     .await
                     .map_err(|e| format!("download stopped: {e}"))?;
@@ -2010,14 +2271,14 @@ impl WaManager {
                     .write(&file, &response.body)
                     .map_err(|e| format!("could not save {}: {e}", file.display()))?;
                 if let Some(old) = stored.filter(|old| *old != picture.id) {
-                    let _ = fs::remove_file(dir.join(store::avatar_file(owner, old)));
+                    lock(&self.retired_avatars).push(dir.join(store::avatar_file(owner, old)));
                 }
                 Ok(Some(picture.id))
             }
             ProfilePictureLookup::Unchanged => Ok(on_disk.map(str::to_string)),
             ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized => {
                 if let Some(old) = stored {
-                    let _ = fs::remove_file(dir.join(store::avatar_file(owner, old)));
+                    lock(&self.retired_avatars).push(dir.join(store::avatar_file(owner, old)));
                 }
                 Ok(None)
             }
@@ -2030,6 +2291,9 @@ impl WaManager {
         let dir = self.dir.join(AVATAR_DIR);
         if let Err(e) = secure_dir(&dir) {
             return log::warn!("whatsapp: could not create {}: {e}", dir.display());
+        }
+        for old in std::mem::take(&mut *lock(&self.retired_avatars)) {
+            let _ = fs::remove_file(old);
         }
         let own = lock(&self.store).own_avatar_due();
         if let Some((id, stored)) = own
@@ -2125,11 +2389,17 @@ impl WaManager {
                 }
                 self.sync_chat_state(generation, client.clone());
                 self.sync_sticker_favorites(generation, client.clone());
+                self.fill_library(generation);
                 self.refresh_ticks(generation, client.clone());
                 self.fetch_all_history(generation, client.clone());
                 self.sync_participants(generation, client.clone());
                 self.sync_blocklist(generation, client.clone());
                 self.sync_avatars(generation, client);
+            }
+            Event::SelfPushNameUpdated(_) => {
+                self.remember_identity(&client);
+                let mgr = self.clone();
+                tauri::async_runtime::spawn(async move { mgr.announce_presence().await });
             }
             Event::Disconnected(_) if self.is_linked() => {
                 self.set_status(|s| s.state = WaState::Connecting);
@@ -2158,7 +2428,11 @@ impl WaManager {
                     let target = convert::revoke(&m.message)
                         .or_else(|| convert::reaction(&m.message).map(|(target, _)| target))
                         .or_else(|| convert::edit(&m.message, 0).map(|edit| edit.target))
-                        .or_else(|| convert::poll_vote(&m.message, 0).map(|vote| vote.target));
+                        .or_else(|| convert::poll_vote(&m.message, 0).map(|vote| vote.target))
+                        .or_else(|| match convert::second_copy(&m.message) {
+                            Some(convert::SecondCopy::Hd { parent, .. }) => Some(parent),
+                            _ => None,
+                        });
                     if let Some(target) = target {
                         self.recall(&m.info.source.chat.to_non_ad_string(), &target);
                     }
@@ -2189,6 +2463,13 @@ impl WaManager {
                             votes.push((m.info.source.chat.to_non_ad_string(), sender, vote));
                             continue;
                         }
+                        if let Some(copy) = convert::second_copy(&m.message) {
+                            if let convert::SecondCopy::Hd { parent, file } = copy {
+                                let chat = m.info.source.chat.to_non_ad_string();
+                                dtos.extend(store.upgrade_to_hd(&chat, &parent, file));
+                            }
+                            continue;
+                        }
                         if convert::is_sealed_edit(&m.message) {
                             log::info!("whatsapp: an edit sealed with the original message's secret was skipped");
                             continue;
@@ -2209,7 +2490,7 @@ impl WaManager {
                             Some((target, emoji)) => {
                                 let chat = m.info.source.chat.to_non_ad_string();
                                 let sender = m.info.source.sender.to_non_ad_string();
-                                let Some(dto) = store.set_reaction(&chat, &target, &sender, emoji.as_deref()) else {
+                                let Some(dto) = store.set_reaction(&chat, &target, &sender, emoji.as_deref(), Some(m.info.timestamp.timestamp_millis())) else {
                                     continue;
                                 };
                                 if let Some(emoji) = &emoji {
@@ -2235,15 +2516,15 @@ impl WaManager {
                     dtos.extend(self.open_vote(&client, &chat, &voter, vote).await);
                 }
                 for dto in dtos {
-                    let _ = self.app.emit("wa://message", dto);
+                    self.emit("message", dto);
                 }
                 pinned_in.sort();
                 pinned_in.dedup();
                 for chat in pinned_in {
-                    let _ = self.app.emit("wa://pins", chat);
+                    self.emit("pins", chat);
                 }
                 for notice in notices {
-                    crate::notify::deliver(&self.app, "whatsapp", "wa://notice", notice);
+                    crate::notify::deliver(&self.app, self.kind.account(), &self.kind.event("notice"), notice);
                 }
                 self.mark_dirty();
             }
@@ -2275,7 +2556,7 @@ impl WaManager {
                     self.wake.notify_one();
                     if !changed.is_empty() {
                         for dto in changed {
-                            let _ = self.app.emit("wa://message", dto);
+                            self.emit("message", dto);
                         }
                         self.mark_dirty();
                     }
@@ -2338,19 +2619,19 @@ impl WaManager {
                 let typing = TypingDto {
                     chat_id: store.canonical(&source.chat.to_non_ad_string()),
                     who: source.is_group.then(|| store.display_name(&sender)),
-                    recording: update.media == ChatPresenceMedia::Audio,
-                    active: update.state == ChatPresence::Composing,
+                    recording: update.state == ChatActivity::RecordingAudio,
+                    active: update.state != ChatActivity::Idle,
                 };
                 drop(store);
-                let _ = self.app.emit("wa://typing", typing);
+                self.emit("typing", typing);
             }
             Event::Presence(update) => {
                 let presence = PresenceDto {
                     chat_id: lock(&self.store).canonical(&update.from.to_non_ad_string()),
-                    online: !update.unavailable,
+                    online: update.status == PresenceStatus::Available,
                     last_seen_ms: update.last_seen.map(|t| t.timestamp_millis()),
                 };
-                let _ = self.app.emit("wa://presence", presence);
+                self.emit("presence", presence);
             }
             Event::ArchiveUpdate(update) => {
                 lock(&self.store).set_archived(
@@ -2364,7 +2645,7 @@ impl WaManager {
                 let group = update.group_jid.to_non_ad_string();
                 if lock(&self.store).apply_group_change(&group, change) {
                     self.mark_dirty();
-                    let _ = self.app.emit("wa://group", lock(&self.store).chat_key(&group));
+                    self.emit("group", lock(&self.store).chat_key(&group));
                 }
             }
             Event::DeleteChatUpdate(update) => {
@@ -2388,7 +2669,7 @@ impl WaManager {
                     update.action.starred.unwrap_or(false),
                 );
                 if let Some(dto) = changed {
-                    let _ = self.app.emit("wa://message", dto);
+                    self.emit("message", dto);
                     self.mark_dirty();
                 }
             }
@@ -2490,6 +2771,11 @@ impl WaManager {
                 for pin in convert::history_pins(&c.id, item) {
                     store.set_message_pin(&c.id, &pin.target, pin.at_ms, pin.until_ms, pin.by.as_deref());
                 }
+                if let Some(convert::SecondCopy::Hd { parent, file }) =
+                    item.message.as_option().and_then(|web| web.message.as_option()).and_then(convert::second_copy)
+                {
+                    store.upgrade_to_hd(&c.id, &parent, file);
+                }
                 if let Some(incoming) = convert::history(&c.id, item) {
                     let id = incoming.message.id.clone();
                     let options = incoming.message.content.poll.as_ref().map(|p| p.options.clone());
@@ -2507,7 +2793,7 @@ impl WaManager {
                     for (author, emoji) in convert::history_reactions(&c.id, item) {
                         let author = author.or_else(|| store.own_id().map(str::to_string));
                         if let Some(author) = author {
-                            store.set_reaction(&c.id, &id, &author, Some(&emoji));
+                            store.set_reaction(&c.id, &id, &author, Some(&emoji), None);
                         }
                     }
                 }
@@ -2650,7 +2936,7 @@ impl WaManager {
                             fetched += count;
                             silent = 0;
                             mgr.save_now();
-                            let _ = mgr.app.emit("wa://history", &chat);
+                            mgr.emit("history", &chat);
                             // Anything already known means the phone has no more before it.
                             let older = mgr.history.oldest(&chat).is_some_and(|now| now.ts_ms < oldest_ts)
                                 || lock(&mgr.store).oldest_message(&chat).is_some_and(|now| now.ts_ms < oldest_ts);
@@ -2682,6 +2968,16 @@ impl WaManager {
                 tokio::time::sleep(BACKFILL_PACE).await;
             }
         });
+    }
+
+    /// Whether all of a chat's history is here; if not, it is fetched
+    /// before the others', as for a search in it.
+    pub fn complete_history(&self, chat_id: &str) -> bool {
+        let complete = lock(&self.store).history_complete(chat_id);
+        if !complete {
+            self.fetch_history_first(chat_id);
+        }
+        complete
     }
 
     /// Fetches this chat's history before the others'.
@@ -2718,11 +3014,80 @@ fn forwarding(context: Option<wa::ContextInfo>, score: u32) -> Option<wa::Contex
     if score == 0 {
         return context;
     }
-    Some(wa::ContextInfo {
-        is_forwarded: Some(true),
-        forwarding_score: Some(score),
-        ..context.unwrap_or_default()
+    Some({
+        let mut context = context.unwrap_or_default();
+        context.is_forwarded = Some(true);
+        context.forwarding_score = Some(score);
+        context
     })
+}
+
+/// `context` naming the people a text mentions, so they are told; with
+/// `everyone`, its "@all" tells the whole group.
+fn with_mentions(context: Option<wa::ContextInfo>, mentioned: Vec<String>, everyone: bool) -> Option<wa::ContextInfo> {
+    if mentioned.is_empty() && !everyone {
+        return context;
+    }
+    Some({
+        let mut context = context.unwrap_or_default();
+        context.mentioned_jid = mentioned;
+        if everyone {
+            context.non_jid_mentions = Some(1);
+        }
+        context
+    })
+}
+
+/// Whether `text` still has "@all" as a word of its own.
+fn mentions_everyone(text: &str) -> bool {
+    text.match_indices(store::EVERYONE).any(|(at, word)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// `text` and the people it mentions as the group names them. The app
+/// writes "@<number>" for each of `mentions`, by the id it knows them by;
+/// a group that addresses its members by LID gets their LIDs instead, one
+/// by phone number gets numbers. A mention no longer in the text is dropped.
+async fn mentioning(client: &Arc<Client>, chat: &Jid, text: &str, mentions: &[String]) -> (String, Vec<String>) {
+    if mentions.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+    let routing = if whatsapp_rust::wacore_binary::JidExt::is_group(chat) { client.groups().routing_info(chat).await.ok() } else { None };
+    let mut text = text.to_string();
+    let mut mentioned = Vec::new();
+    for id in mentions {
+        let Ok(person) = id.parse::<Jid>() else { continue };
+        let written = format!("@{}", person.user);
+        if find_mention(&text, &written).is_none() {
+            continue;
+        }
+        let addressed = match routing.as_deref() {
+            Some(r) if matches!(r.addressing_mode, AddressingMode::Lid) && person.is_pn() => {
+                r.lid_user_for_phone_user(&person.user).map(|lid| Jid::lid(lid.clone()))
+            }
+            Some(r) if matches!(r.addressing_mode, AddressingMode::Pn) && person.is_lid() => {
+                r.phone_jid_for_lid_user(&person.user).cloned()
+            }
+            _ => None,
+        }
+        .unwrap_or_else(|| person.clone());
+        let now = format!("@{}", addressed.user);
+        while let Some(at) = find_mention(&text, &written) {
+            text.replace_range(at..at + written.len(), &now);
+        }
+        mentioned.push(addressed.to_non_ad_string());
+    }
+    (text, mentioned)
+}
+
+/// Where "@<number>" is in `text` as a whole word, not the start of a longer number.
+fn find_mention(text: &str, written: &str) -> Option<usize> {
+    text.match_indices(written)
+        .find(|(at, _)| !text[at + written.len()..].starts_with(|c: char| c.is_ascii_digit()))
+        .map(|(at, _)| at)
 }
 
 /// A group's members as the store keeps them: (id, phone number id, LID).
@@ -2783,4 +3148,9 @@ fn group_change(action: &GroupNotificationAction) -> Option<store::GroupChange> 
         GroupNotificationAction::Unlocked => store::GroupChange::Locked(false),
         _ => return None,
     })
+}
+
+/// Where a chat's profile picture is asked for: groups have their own route.
+fn picture_target(jid: &Jid) -> ProfilePictureTarget<'_> {
+    if whatsapp_rust::wacore_binary::JidExt::is_group(jid) { ProfilePictureTarget::Group(jid) } else { ProfilePictureTarget::Contact(jid) }
 }

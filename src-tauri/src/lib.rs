@@ -1,22 +1,29 @@
 mod account;
 mod badge_font;
+mod device_name;
 mod dropped;
 #[cfg(debug_assertions)]
 mod devfiles;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod emoji;
+mod keys;
 mod link_preview;
 mod klipy;
 mod links;
+mod loopback;
 mod notify;
 #[cfg(target_os = "linux")]
 mod players;
 mod signal;
+mod telegram;
 mod sqlcipher;
+mod gif_video;
 mod sticker_image;
+mod stickers;
 mod store;
 mod tray;
 mod vault;
+mod voice;
 mod wa;
 
 use std::sync::Arc;
@@ -73,8 +80,32 @@ fn media_response(
     let Ok(len) = body.len() else {
         return tauri::http::Response::builder().status(404).body(Vec::new());
     };
-    let wanted = range
-        .and_then(|r| r.to_str().ok())
+    let part = |start: usize, end: usize| body.read(start, end);
+    match byte_range(range, len) {
+        Ok(None) => match part(0, len.saturating_sub(1)) {
+            Ok(bytes) => builder.body(bytes),
+            Err(_) => tauri::http::Response::builder().status(500).body(Vec::new()),
+        },
+        Ok(Some((start, end))) => match part(start, end) {
+            Ok(bytes) => builder
+                .status(206)
+                .header("Content-Range", format!("bytes {start}-{end}/{len}"))
+                .body(bytes),
+            Err(_) => tauri::http::Response::builder().status(500).body(Vec::new()),
+        },
+        Err(()) => builder.status(416).header("Content-Range", format!("bytes */{len}")).body(Vec::new()),
+    }
+}
+
+/// The first and last byte a `Range` header asks for, of `len` bytes: `None`
+/// without the header, an error when the part cannot be given.
+fn byte_range(range: Option<&tauri::http::HeaderValue>, len: usize) -> Result<Option<(usize, usize)>, ()> {
+    let Some(range) = range else {
+        return Ok(None);
+    };
+    range
+        .to_str()
+        .ok()
         .and_then(|r| r.strip_prefix("bytes="))
         .and_then(|r| r.split_once('-'))
         .and_then(|(start, end)| {
@@ -85,22 +116,9 @@ fn media_response(
                 (start, end) => (start.parse().ok()?, end.parse::<usize>().ok()?.min(len.checked_sub(1)?)),
             };
             (start <= end).then_some((start, end))
-        });
-    let part = |start: usize, end: usize| body.read(start, end);
-    match (range, wanted) {
-        (None, _) => match part(0, len.saturating_sub(1)) {
-            Ok(bytes) => builder.body(bytes),
-            Err(_) => tauri::http::Response::builder().status(500).body(Vec::new()),
-        },
-        (Some(_), Some((start, end))) => match part(start, end) {
-            Ok(bytes) => builder
-                .status(206)
-                .header("Content-Range", format!("bytes {start}-{end}/{len}"))
-                .body(bytes),
-            Err(_) => tauri::http::Response::builder().status(500).body(Vec::new()),
-        },
-        (Some(_), None) => builder.status(416).header("Content-Range", format!("bytes */{len}")).body(Vec::new()),
-    }
+        })
+        .map(Some)
+        .ok_or(())
 }
 
 #[derive(Clone, Copy)]
@@ -118,12 +136,20 @@ fn find_file(dir: &std::path::Path, scheme: Scheme, name: &str) -> Option<std::p
         return None;
     }
     let candidates = match scheme {
-        Scheme::Avatar => vec![dir.join(wa::AVATAR_DIR).join(name), dir.join("signal").join(signal::AVATAR_DIR).join(name)],
+        Scheme::Avatar => vec![
+            dir.join(wa::AVATAR_DIR).join(name),
+            wa::Kind::Business.dir(dir).join(wa::AVATAR_DIR).join(name),
+            dir.join("signal").join(signal::AVATAR_DIR).join(name),
+            dir.join("telegram").join(telegram::AVATAR_DIR).join(name),
+        ],
         Scheme::Media => vec![
             dir.join("signal").join(signal::MEDIA_DIR).join(name),
             dir.join(wa::MEDIA_DIR).join(name),
             dir.join(wa::LINK_THUMB_DIR).join(name),
+            wa::Kind::Business.dir(dir).join(wa::MEDIA_DIR).join(name),
+            wa::Kind::Business.dir(dir).join(wa::LINK_THUMB_DIR).join(name),
             dir.join(link_preview::PREVIEW_DIR).join(name),
+            stickers::Central::dir(dir).join("files").join(name),
         ],
     };
     candidates.into_iter().find(|path| path.is_file())
@@ -168,6 +194,21 @@ fn serve(
         log::warn!("{name}: {}", response.status());
     }
     response
+}
+
+/// Answers a file request on a worker thread: reading and decrypting on the
+/// main thread would hold the window up while a list of pictures loads.
+fn serve_off_main(
+    app: &tauri::AppHandle,
+    scheme: Scheme,
+    request: tauri::http::Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    let dir = app.path().app_data_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let range = request.headers().get("range");
+        responder.respond(serve(dir.as_deref(), scheme, request.uri().path(), range));
+    });
 }
 
 /// Prints warnings and errors to stderr. `OMEGA_ZAP_LOG` raises it, for
@@ -234,33 +275,32 @@ pub fn run() {
         // the background, instead of fighting it over the sessions.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::bring_up(app)))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(notify::Shown::default())
         .manage(dropped::Dropped::default())
+        .manage(voice::Recorder::default())
         .on_window_event(|window, event| {
             dropped::on_window_event(window, event);
             tray::on_window_event(window, event);
         })
         // Serves saved profile pictures: avatar://localhost/<file name>. Each
         // network keeps its own, under names that cannot clash.
-        .register_uri_scheme_protocol("avatar", |ctx, request| {
-            let dir = ctx.app_handle().path().app_data_dir().ok();
-            serve(dir.as_deref(), Scheme::Avatar, request.uri().path(), request.headers().get("range"))
+        .register_asynchronous_uri_scheme_protocol("avatar", |ctx, request, responder| {
+            serve_off_main(ctx.app_handle(), Scheme::Avatar, request, responder)
         })
         // Serves downloaded attachments and WhatsApp link pictures:
         // media://localhost/<file name>.
-        .register_uri_scheme_protocol("media", |ctx, request| {
-            let dir = ctx.app_handle().path().app_data_dir().ok();
-            serve(dir.as_deref(), Scheme::Media, request.uri().path(), request.headers().get("range"))
+        .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
+            serve_off_main(ctx.app_handle(), Scheme::Media, request, responder)
         })
         .setup(|app| {
+            quit_on_signals(app.handle().clone());
+            debug_assert_eq!(app.config().identifier, account::IDENTIFIER);
             let dir = app.path().app_data_dir()?;
+            account::move_old_data(&dir);
             if let Err(e) = vault::open(&dir) {
                 log::error!("{e}");
-                let _ = notify_rust::Notification::new()
-                    .appname("Omega Zap")
-                    .summary("Omega Zap could not open your messages")
-                    .body(&e)
-                    .show();
+                let _ = notify::plain("Omega Zap could not open your messages", &e, None);
                 std::process::exit(1);
             }
             // The chat stores first, before anything reads or saves them.
@@ -289,18 +329,32 @@ pub fn run() {
             );
             #[cfg(debug_assertions)]
             devfiles::start(dir.clone());
+            #[cfg(target_os = "linux")]
+            loopback::start(dir.clone());
             app.manage(tray::Background::new(dir.clone()));
+            app.manage(device_name::DeviceName::new(dir.clone()));
             let signal = signal::SignalManager::new(app.handle().clone(), dir.join("signal"))?;
-            let manager = wa::WaManager::new(app.handle().clone(), dir)?;
-            manager.start();
-            app.manage(manager);
+            let stickers = Arc::new(stickers::Central::open(&dir, &[wa::Kind::Personal.dir(&dir), wa::Kind::Business.dir(&dir)])?);
+            app.manage(stickers.clone());
+            let accounts = wa::WaAccounts {
+                personal: wa::WaManager::new(app.handle().clone(), &dir, wa::Kind::Personal, stickers.clone())?,
+                business: wa::WaManager::new(app.handle().clone(), &dir, wa::Kind::Business, stickers)?,
+            };
+            for manager in accounts.all() {
+                manager.start();
+            }
+            app.manage(accounts);
             signal.start();
             app.manage(signal);
+            let telegram = telegram::TgManager::new(app.handle().clone(), dir.join("telegram"))?;
+            telegram.start();
+            app.manage(telegram);
             #[cfg(all(unix, not(target_os = "macos")))]
             if let Err(e) = notify::register_desktop_entry() {
                 log::warn!("could not register with the desktop: {e}");
             }
             tray::setup(app.handle())?;
+            notify::setup(app.handle());
             #[cfg(target_os = "linux")]
             players::allow_autoplay(match &app.config().build.dev_url {
                 Some(url) if cfg!(debug_assertions) => url.to_string(),
@@ -313,6 +367,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             dropped::read_dropped_file,
+            loopback::media_server,
+            account::pick_folder,
+            device_name::device_label,
+            device_name::set_device_label,
             wa::commands::wa_status,
             wa::commands::wa_start_linking,
             wa::commands::wa_cancel_linking,
@@ -326,6 +384,7 @@ pub fn run() {
             wa::commands::wa_react,
             wa::commands::wa_fetch_media,
             wa::commands::wa_open_media,
+            wa::commands::wa_save_media,
             wa::commands::wa_send_file,
             wa::commands::wa_link_thumbnail,
             wa::commands::wa_lists,
@@ -336,6 +395,8 @@ pub fn run() {
             wa::commands::wa_pinned_messages,
             wa::commands::wa_pin_message,
             wa::commands::wa_group_info,
+            wa::commands::wa_message_info,
+            wa::commands::wa_complete_history,
             wa::commands::wa_group_details,
             wa::commands::wa_edit_message,
             wa::commands::wa_vote_poll,
@@ -357,6 +418,7 @@ pub fn run() {
             wa::commands::wa_delete_chat,
             wa::commands::wa_set_blocked,
             wa::commands::wa_leave_group,
+            wa::commands::wa_create_group,
             wa::commands::wa_edit_group,
             wa::commands::wa_change_members,
             wa::commands::wa_clear_chat,
@@ -369,13 +431,25 @@ pub fn run() {
             wa::commands::wa_set_sticker_favorite,
             wa::commands::wa_message_sticker,
             wa::commands::wa_sticker_store,
+            wa::commands::wa_add_shared_pack,
             wa::commands::wa_install_pack,
             wa::commands::wa_remove_pack,
             wa::commands::wa_create_pack,
             wa::commands::wa_rename_pack,
             wa::commands::wa_add_to_pack,
             wa::commands::wa_remove_from_pack,
+            wa::commands::wa_move_in_pack,
+            stickers::stickers_info,
+            stickers::stickers_probe,
+            wa::commands::wa_make_sticker,
+            wa::commands::wa_make_gif,
             wa::commands::wa_send_gif,
+            wa::commands::wa_send_voice,
+            voice::voice_start,
+            voice::voice_pause,
+            voice::voice_cancel,
+            voice::voice_preview,
+            voice::voice_microphones,
             wa::commands::wa_send_recent_gif,
             wa::commands::wa_send_klipy_sticker,
             wa::commands::wa_add_klipy_sticker,
@@ -388,8 +462,9 @@ pub fn run() {
             tray::set_tray_badge,
             tray::take_pending_open,
             links::resolve_short_link,
+            links::browsers,
+            links::open_in_browser,
             link_preview::link_preview,
-            links::instagram_embed_plays,
             links::x_video,
             signal::commands::signal_status,
             signal::commands::signal_start_linking,
@@ -400,12 +475,23 @@ pub fn run() {
             signal::commands::signal_get_messages,
             signal::commands::signal_mark_read,
             signal::commands::signal_send_text,
+            signal::commands::signal_group_info,
+            signal::commands::signal_message_info,
             signal::commands::signal_send_file,
             signal::commands::signal_delete_message,
             signal::commands::signal_edit_message,
             signal::commands::signal_fetch_media,
             signal::commands::signal_open_media,
+            signal::commands::signal_view_once_viewed,
+            signal::commands::signal_save_media,
             signal::commands::signal_react,
+            signal::commands::signal_set_typing,
+            signal::commands::signal_set_blocked,
+            signal::commands::signal_set_disappearing,
+            signal::commands::signal_sticker_packs,
+            signal::commands::signal_upload_stickers,
+            signal::commands::signal_send_sticker,
+            signal::commands::signal_respond_request,
             signal::commands::signal_lists,
             signal::commands::signal_set_favorite,
             signal::commands::signal_save_list,
@@ -423,6 +509,41 @@ pub fn run() {
             signal::commands::signal_set_pinned,
             signal::commands::signal_delete_chat,
             signal::commands::signal_clear_chat,
+            telegram::commands::tg_status,
+            telegram::commands::tg_start_linking,
+            telegram::commands::tg_cancel_linking,
+            telegram::commands::tg_submit_password,
+            telegram::commands::tg_reconnect,
+            telegram::commands::tg_logout,
+            telegram::commands::tg_list_chats,
+            telegram::commands::tg_get_messages,
+            telegram::commands::tg_older_messages,
+            telegram::commands::tg_mark_read,
+            telegram::commands::tg_send_text,
+            telegram::commands::tg_send_file,
+            telegram::commands::tg_edit_message,
+            telegram::commands::tg_delete_message,
+            telegram::commands::tg_react,
+            telegram::commands::tg_fetch_media,
+            telegram::commands::tg_open_media,
+            telegram::commands::tg_save_media,
+            telegram::commands::tg_lists,
+            telegram::commands::tg_set_favorite,
+            telegram::commands::tg_save_list,
+            telegram::commands::tg_delete_list,
+            telegram::commands::tg_set_starred,
+            telegram::commands::tg_starred,
+            telegram::commands::tg_search,
+            telegram::commands::tg_contacts,
+            telegram::commands::tg_person,
+            telegram::commands::tg_person_details,
+            telegram::commands::tg_group_info,
+            telegram::commands::tg_set_unread,
+            telegram::commands::tg_set_muted,
+            telegram::commands::tg_set_archived,
+            telegram::commands::tg_set_pinned,
+            telegram::commands::tg_delete_chat,
+            telegram::commands::tg_clear_chat,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -433,15 +554,57 @@ pub fn run() {
                 api.prevent_exit();
             }
             if let tauri::RunEvent::Exit = event {
-                if let Some(manager) = app.try_state::<Arc<wa::WaManager>>() {
-                    manager.save_now();
+                if let Some(accounts) = app.try_state::<wa::WaAccounts>() {
+                    // Stop the connections before the last save: a message
+                    // that came in after it would be confirmed to WhatsApp,
+                    // so never sent again, yet never written here.
+                    let managers = accounts.all();
+                    tauri::async_runtime::block_on(async {
+                        let stops = futures::future::join_all(managers.iter().map(|m| m.stop_for_exit()));
+                        if tokio::time::timeout(std::time::Duration::from_secs(3), stops).await.is_err() {
+                            log::warn!("whatsapp: connections still open at quit; saving anyway");
+                        }
+                    });
+                    for manager in managers {
+                        manager.save_now();
+                    }
                 }
                 if let Some(manager) = app.try_state::<Arc<signal::SignalManager>>() {
+                    let stop = tokio::time::timeout(std::time::Duration::from_secs(3), manager.stop_for_exit());
+                    if tauri::async_runtime::block_on(stop).is_err() {
+                        log::warn!("signal: the bridge was still running at quit; saving anyway");
+                    }
+                    manager.save_now();
+                }
+                if let Some(manager) = app.try_state::<Arc<telegram::TgManager>>() {
+                    manager.stop_for_exit();
                     manager.save_now();
                 }
                 vault::clear_runtime_dir();
             }
         });
+}
+
+/// A kill, Ctrl+C in a terminal or the session ending quits like Quit does,
+/// so what arrived since the last save is written first.
+fn quit_on_signals(app: tauri::AppHandle) {
+    #[cfg(unix)]
+    tauri::async_runtime::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))
+        else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+        app.exit(0);
+    });
+    #[cfg(not(unix))]
+    let _ = app;
 }
 
 #[cfg(test)]

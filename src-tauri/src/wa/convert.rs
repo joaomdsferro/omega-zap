@@ -4,7 +4,7 @@ use whatsapp_rust::waproto::whatsapp::web_message_info::Status as WebStatus;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use super::store::{CardPhone, Content, ContactCard, Delivery, Incoming, LinkPreview, MsgKind, Place, Poll, ReplyRef, StoredMessage, CdnRef};
+use super::store::{CardPhone, Content, ContactCard, Delivery, Incoming, LinkPreview, MsgKind, Place, Poll, ReplyRef, SharedPack, SharedSticker, StoredMessage, CdnRef};
 
 fn non_empty(text: &Option<String>) -> Option<String> {
     text.as_ref().filter(|t| !t.trim().is_empty()).cloned()
@@ -28,6 +28,8 @@ fn with_context(c: &mut Content, ctx: &MessageField<wa::ContextInfo>) {
     if ctx.is_forwarded == Some(true) {
         c.forwarded = ctx.forwarding_score.unwrap_or(0).max(1);
     }
+    // 1 is "@all": everyone in the group.
+    c.mentions_all = ctx.non_jid_mentions.is_some_and(|n| n & 1 != 0);
 }
 
 fn encoded(field: &Option<Vec<u8>>) -> Option<String> {
@@ -52,6 +54,10 @@ fn large_thumbnail(ext: &wa::message::ExtendedTextMessage) -> Option<CdnRef> {
 /// The fields every WhatsApp media message carries, whatever its type.
 struct Fields<'a> {
     direct_path: &'a Option<String>,
+    url: &'a Option<String>,
+    /// A full URL on WhatsApp's static host, for files of WhatsApp's own
+    /// messages, like the welcome video: there is no CDN path then.
+    static_url: Option<&'a String>,
     media_key: &'a Option<Vec<u8>>,
     file_sha256: &'a Option<Vec<u8>>,
     file_enc_sha256: &'a Option<Vec<u8>>,
@@ -61,8 +67,14 @@ struct Fields<'a> {
 
 /// Where a file is on the CDN. `kind` is `None` for a photo.
 fn file_ref(f: Fields<'_>, kind: Option<&str>, width: Option<u32>, height: Option<u32>) -> Option<CdnRef> {
+    let path = non_empty(f.direct_path)
+        .or_else(|| path_of_url(f.url))
+        .or_else(|| f.static_url.filter(|u| u.starts_with("https://")).cloned());
+    if path.is_none() || f.media_key.is_none() {
+        log::info!("whatsapp: {} with no file to fetch (path: {}, key: {})", kind.unwrap_or("photo"), path.is_some(), f.media_key.is_some());
+    }
     Some(CdnRef {
-        path: non_empty(f.direct_path)?,
+        path: path?,
         key: encoded(f.media_key)?,
         sha256: encoded(f.file_sha256)?,
         enc_sha256: encoded(f.file_enc_sha256)?,
@@ -75,10 +87,21 @@ fn file_ref(f: Fields<'_>, kind: Option<&str>, width: Option<u32>, height: Optio
     })
 }
 
+/// The CDN path in a full media URL. Some messages, like WhatsApp's own
+/// welcome video, carry only the URL.
+fn path_of_url(url: &Option<String>) -> Option<String> {
+    let rest = non_empty(url)?;
+    let rest = rest.split_once("://").map_or(rest.as_str(), |(_, r)| r);
+    let path = &rest[rest.find('/')?..];
+    Some(path.to_string())
+}
+
 macro_rules! fields {
     ($m:expr) => {
         Fields {
             direct_path: &$m.direct_path,
+            url: &$m.url,
+            static_url: None,
             media_key: &$m.media_key,
             file_sha256: &$m.file_sha256,
             file_enc_sha256: &$m.file_enc_sha256,
@@ -89,11 +112,11 @@ macro_rules! fields {
 }
 
 fn image_ref(image: &wa::message::ImageMessage) -> Option<CdnRef> {
-    file_ref(fields!(image), None, image.width, image.height)
+    file_ref(Fields { static_url: image.static_url.as_ref(), ..fields!(image) }, None, image.width, image.height)
 }
 
 fn video_ref(video: &wa::message::VideoMessage, kind: &str) -> Option<CdnRef> {
-    file_ref(fields!(video), Some(kind), video.width, video.height)
+    file_ref(Fields { static_url: video.static_url.as_ref(), ..fields!(video) }, Some(kind), video.width, video.height)
 }
 
 /// The link card of a text message, when the sender's phone made one.
@@ -177,6 +200,43 @@ pub fn content(message: &wa::Message) -> Option<Content> {
         let mut c = Content::media(MsgKind::Media, "Sticker", None);
         with_context(&mut c, &sticker.context_info);
         c.wa_media = file_ref(fields!(sticker), Some("sticker"), sticker.width, sticker.height);
+        return Some(c);
+    }
+    if let Some(pack) = base.sticker_pack_message.as_option() {
+        let mut c = Content::media(MsgKind::Media, "Sticker pack", non_empty(&pack.caption));
+        with_context(&mut c, &pack.context_info);
+        let zip = (|| {
+            Some(CdnRef {
+                path: non_empty(&pack.direct_path)?,
+                key: encoded(&pack.media_key)?,
+                sha256: encoded(&pack.file_sha256)?,
+                enc_sha256: encoded(&pack.file_enc_sha256)?,
+                size: pack.file_length.unwrap_or_default(),
+                mime: Some("application/zip".into()),
+                width: 0,
+                height: 0,
+                kind: Some("sticker_pack".into()),
+                file_name: None,
+            })
+        })();
+        c.sticker_pack = Some(SharedPack {
+            id: non_empty(&pack.sticker_pack_id).unwrap_or_default(),
+            name: non_empty(&pack.name).unwrap_or_else(|| "Sticker pack".into()),
+            publisher: non_empty(&pack.publisher).unwrap_or_default(),
+            stickers: pack
+                .stickers
+                .iter()
+                .filter_map(|s| {
+                    Some(SharedSticker {
+                        file: non_empty(&s.file_name)?,
+                        emojis: s.emojis.clone(),
+                        animated: s.is_animated == Some(true),
+                        lottie: s.is_lottie == Some(true),
+                    })
+                })
+                .collect(),
+            zip,
+        });
         return Some(c);
     }
     if let Some(location) = base.location_message.as_option() {
@@ -290,8 +350,6 @@ pub(crate) fn parse_vcard(vcard: &str) -> (Option<String>, Vec<CardPhone>) {
 pub struct SealedVote {
     /// The poll.
     pub target: String,
-    /// Who made the poll, as the vote names it: `None` for us.
-    pub creator: Option<String>,
     pub payload: Vec<u8>,
     pub iv: Vec<u8>,
     pub at_ms: i64,
@@ -304,7 +362,6 @@ pub fn poll_vote(message: &wa::Message, sent_ms: i64) -> Option<SealedVote> {
     let vote = update.vote.as_option()?;
     Some(SealedVote {
         target: key.id.clone()?,
-        creator: if key.from_me == Some(true) { None } else { key.participant.clone().or_else(|| key.remote_jid.clone()) },
         payload: vote.enc_payload.clone()?,
         iv: vote.enc_iv.clone()?,
         at_ms: update.sender_timestamp_ms.filter(|t| *t > 0).unwrap_or(sent_ms),
@@ -514,7 +571,44 @@ pub fn history_reactions(chat_id: &str, item: &wa::HistorySyncMsg) -> Vec<(Optio
 }
 
 /// A live (or offline-drained) message from the event stream.
+/// A message that is a second copy of one sent just before it, not a
+/// message of its own.
+#[derive(Debug)]
+pub enum SecondCopy {
+    /// The HD version of a photo or video, which the phone sends after the
+    /// standard one: it takes the place of that message's file.
+    Hd { parent: String, file: CdnRef },
+    /// Another copy with nothing to add here: an HEVC video (the standard
+    /// one plays everywhere) or a motion photo's clip.
+    Skip,
+}
+
+/// What a message is when it is a second copy of another.
+pub fn second_copy(message: &wa::Message) -> Option<SecondCopy> {
+    use wa::message_association::AssociationType as T;
+    let base = message.get_base_message();
+    let child = base.associated_child_message.as_option().and_then(|w| w.message.as_option());
+    let association = [Some(base), child.map(|c| c.get_base_message())].into_iter().flatten().find_map(|m| {
+        m.message_context_info.as_option().and_then(|info| info.message_association.as_option())
+    })?;
+    match association.association_type? {
+        T::HD_IMAGE_DUAL_UPLOAD | T::HD_VIDEO_DUAL_UPLOAD => {
+            let parent = association.parent_message_key.as_option().and_then(|key| key.id.clone());
+            let file = content(message).and_then(|c| c.wa_media);
+            Some(match (parent, file) {
+                (Some(parent), Some(file)) => SecondCopy::Hd { parent, file },
+                _ => SecondCopy::Skip,
+            })
+        }
+        T::HEVC_VIDEO_DUAL_UPLOAD | T::MOTION_PHOTO => Some(SecondCopy::Skip),
+        _ => None,
+    }
+}
+
 pub fn live(message: &wa::Message, info: &MessageInfo) -> Option<Incoming> {
+    if second_copy(message).is_some() {
+        return None;
+    }
     let content = content(message)?;
     let source = &info.source;
 
@@ -544,9 +638,12 @@ pub fn live(message: &wa::Message, info: &MessageInfo) -> Option<Incoming> {
             reactions: Vec::new(),
             wire: None,
             read_by: Vec::new(),
+            receipts: Vec::new(),
             starred: false,
             deleted: None,
             edited_ms: None,
+            expires_in: None,
+            expires_at_ms: None,
         },
     })
 }
@@ -555,7 +652,11 @@ pub fn live(message: &wa::Message, info: &MessageInfo) -> Option<Incoming> {
 pub fn history(chat_id: &str, item: &wa::HistorySyncMsg) -> Option<Incoming> {
     let web = item.message.as_option()?;
     let key = web.key.as_option()?;
-    let mut content = content(web.message.as_option()?)?;
+    let message = web.message.as_option()?;
+    if second_copy(message).is_some() {
+        return None;
+    }
+    let mut content = content(message)?;
     if let Some(poll) = content.poll.as_mut().filter(|p| p.secret.is_none()) {
         poll.secret = encoded(&web.message_secret);
     }
@@ -591,9 +692,12 @@ pub fn history(chat_id: &str, item: &wa::HistorySyncMsg) -> Option<Incoming> {
             reactions: Vec::new(),
             wire: None,
             read_by: Vec::new(),
+            receipts: Vec::new(),
             starred: web.starred.unwrap_or(false),
             deleted: None,
             edited_ms: None,
+            expires_in: None,
+            expires_at_ms: None,
         },
     })
 }
@@ -601,6 +705,46 @@ pub fn history(chat_id: &str, item: &wa::HistorySyncMsg) -> Option<Incoming> {
 #[cfg(test)]
 mod card_tests {
     use super::*;
+
+    fn photo(association: Option<wa::message_association::AssociationType>) -> wa::Message {
+        let mut info = wa::MessageContextInfo::default();
+        if let Some(kind) = association {
+            let mut parent = wa::MessageKey::default();
+            parent.id = Some("SD1".into());
+            let mut link = wa::MessageAssociation::default();
+            link.association_type = Some(kind);
+            link.parent_message_key = MessageField::some(parent);
+            info.message_association = MessageField::some(link);
+        }
+        let mut image = wa::message::ImageMessage::default();
+        image.direct_path = Some("/v/hd".into());
+        image.media_key = Some(b"key".to_vec());
+        image.file_sha256 = Some(b"hd".to_vec());
+        image.file_enc_sha256 = Some(b"enc".to_vec());
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some(image);
+        inner.message_context_info = MessageField::some(info);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut outer = wa::Message::default();
+        outer.associated_child_message = MessageField::some(wrapper);
+        outer
+    }
+
+    #[test]
+    fn hd_copies_upgrade_the_message_they_follow() {
+        use wa::message_association::AssociationType as T;
+        match second_copy(&photo(Some(T::HD_IMAGE_DUAL_UPLOAD))) {
+            Some(SecondCopy::Hd { parent, file }) => {
+                assert_eq!(parent, "SD1");
+                assert_eq!(file.sha256, BASE64.encode(b"hd"));
+            }
+            other => panic!("not an HD copy: {other:?}"),
+        }
+        assert!(matches!(second_copy(&photo(Some(T::MOTION_PHOTO))), Some(SecondCopy::Skip)));
+        assert!(second_copy(&photo(Some(T::MEDIA_ALBUM))).is_none());
+        assert!(second_copy(&photo(None)).is_none());
+    }
 
     #[test]
     fn vcards_give_names_and_numbers() {

@@ -18,20 +18,32 @@ export interface MessageInputHandle {
   replaceBefore: (start: number, text: string) => void;
   /** Puts `before` and `after` around the selection, or takes them away. */
   wrap: (before: string, after?: string) => void;
+  /** Starts every line the selection touches as a quote or list item, or takes that start away. */
+  block: (kind: LineBlock) => void;
   setText: (text: string) => void;
 }
+
+export type LineBlock = "quote" | "bullet" | "number";
+
+const BLOCK_START = /^(> |[-*] |\d{1,3}\. )/;
 
 interface MessageInputProps {
   /** The text was changed; `caret` is where the cursor is in it. */
   onChange: (text: string, caret: number) => void;
   /** The cursor moved without the text changing. */
   onCaret?: (caret: number) => void;
+  /** Text was selected, at `rect` on screen; null when nothing is. */
+  onSelect?: (rect: DOMRect | null) => void;
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   /** Files pasted in. Text is pasted as plain text. */
   onPasteFiles?: (files: File[]) => void;
   placeholder: string;
   disabled?: boolean;
   label: string;
+  /** People picked to mention, "@Name", marked where they are in the text. */
+  mentions?: string[];
+  /** Reads ||spoilers|| and gives Ctrl+Shift+B for them (Signal). */
+  spoilers?: boolean;
 }
 
 interface Snapshot {
@@ -44,6 +56,11 @@ interface Snapshot {
 const UNDO_GROUP_MS = 700;
 const UNDO_LIMIT = 200;
 
+/** A block the browser added, say on paste, starts a new line when it isn't first. */
+function startsLine(node: Node, index: number): boolean {
+  return index > 0 && node instanceof HTMLElement && /^(DIV|P)$/.test(node.tagName);
+}
+
 /** The text a part of the box stands for: emoji images count as the emoji they show. */
 function textOf(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? "";
@@ -51,19 +68,34 @@ function textOf(node: Node): string {
   if (node instanceof HTMLBRElement) return node.hasAttribute("data-end") ? "" : "\n";
   let text = "";
   node.childNodes.forEach((child, index) => {
-    // A block the browser added, say on paste, starts a new line.
-    if (index > 0 && child instanceof HTMLElement && /^(DIV|P)$/.test(child.tagName)) text += "\n";
+    if (startsLine(child, index)) text += "\n";
     text += textOf(child);
   });
   return text;
 }
 
-/** Where a point in the box falls in its text. */
+/** How much text the first `end` children of `parent` stand for. */
+function lengthBefore(parent: Node, end: number): number {
+  let length = 0;
+  for (let index = 0; index < end; index++) {
+    const child = parent.childNodes[index];
+    if (startsLine(child, index)) length += 1;
+    length += textOf(child).length;
+  }
+  return length;
+}
+
+/** Where a point in the box falls in its text. Counted up the tree from the
+ * point rather than from a copy of everything before it, which every
+ * keystroke would otherwise make, twice. */
 function offsetOf(root: HTMLElement, node: Node, offset: number): number {
-  const range = document.createRange();
-  range.setStart(root, 0);
-  range.setEnd(node, offset);
-  return textOf(range.cloneContents()).length;
+  let length = node.nodeType === Node.TEXT_NODE ? offset : lengthBefore(node, Math.min(offset, node.childNodes.length));
+  for (let child = node; child !== root && child.parentNode; child = child.parentNode) {
+    const index = Array.prototype.indexOf.call(child.parentNode.childNodes, child);
+    length += lengthBefore(child.parentNode, index);
+    if (startsLine(child, index)) length += 1;
+  }
+  return length;
 }
 
 /** The point in the box at `offset` in its text. */
@@ -93,7 +125,7 @@ function pointAt(root: HTMLElement, offset: number): [Node, number] {
 }
 
 export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(function MessageInput(
-  { onChange, onCaret, onKeyDown, onPasteFiles, placeholder, disabled, label },
+  { onChange, onCaret, onSelect, onKeyDown, onPasteFiles, placeholder, disabled, label, mentions, spoilers = false },
   ref,
 ) {
   const box = useRef<HTMLDivElement>(null);
@@ -108,6 +140,10 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
   report.current = onChange;
   const reportCaret = useRef(onCaret);
   reportCaret.current = onCaret;
+  const reportSelect = useRef(onSelect);
+  reportSelect.current = onSelect;
+  const marked = useRef(mentions);
+  marked.current = mentions;
 
   function readSelection(): { start: number; end: number } | null {
     const root = box.current;
@@ -134,13 +170,47 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
     current?.addRange(range);
   }
 
-  /** Draws `value` and puts the cursor at `start`–`end`. */
-  function draw(value: string, start: number, end = start) {
+  /** Draws `value` and puts the cursor at `start`–`end`. With `typed`, the
+   * browser has just put the text and the cursor there itself: when the
+   * drawing comes out the same, the cursor is left alone, since setting the
+   * selection again makes WebKit lay out and spell-check the box anew. */
+  function draw(value: string, start: number, end = start, typed = false) {
     const root = box.current;
     if (!root) return;
-    const html = editorHtml(value);
-    if (root.innerHTML !== html) root.innerHTML = html;
+    const html = editorHtml(value, 20, marked.current, spoilers);
+    if (root.innerHTML !== html) {
+      // Emptying the box takes its scroll back to the top.
+      const scroll = root.scrollTop;
+      root.innerHTML = html;
+      root.scrollTop = scroll;
+    } else if (typed) {
+      selection.current = { start, end };
+      return;
+    }
     placeSelection(start, end);
+    revealCaret(end);
+  }
+
+  /** Scrolls the box so the cursor, at `offset`, can be seen. A cursor on an
+   * empty line has no box of its own to measure, so a mark is put there for
+   * a moment. */
+  function revealCaret(offset: number) {
+    const root = box.current;
+    if (!root || document.activeElement !== root || root.scrollHeight <= root.clientHeight) return;
+    const range = document.createRange();
+    range.setStart(...pointAt(root, offset));
+    let rect = range.getBoundingClientRect();
+    if (rect.height === 0) {
+      const mark = document.createElement("span");
+      mark.textContent = "​";
+      range.insertNode(mark);
+      rect = mark.getBoundingClientRect();
+      mark.remove();
+      placeSelection(selection.current.start, selection.current.end);
+    }
+    const view = root.getBoundingClientRect();
+    if (rect.bottom > view.bottom) root.scrollTop += rect.bottom - view.bottom + 10;
+    else if (rect.top < view.top) root.scrollTop -= view.top - rect.top + 10;
   }
 
   function remember(kind: "type" | "step") {
@@ -178,7 +248,7 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
     // The selection kept is still the one from before this change.
     if (value !== text.current) remember("type");
     text.current = value;
-    draw(value, at.start, at.end);
+    draw(value, at.start, at.end, true);
     report.current(value, at.end);
   }
 
@@ -205,6 +275,33 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
     commit(value, start + before.length, end + before.length);
   }
 
+  function block(kind: LineBlock) {
+    const { start, end } = readSelection() ?? selection.current;
+    const current = text.current;
+    const from = current.lastIndexOf("\n", start - 1) + 1;
+    const lineEnd = current.indexOf("\n", Math.max(end - (end > start && current[end - 1] === "\n" ? 1 : 0), from));
+    const to = lineEnd === -1 ? current.length : lineEnd;
+    const lines = current.slice(from, to).split("\n");
+    const has = (line: string) =>
+      kind === "quote" ? line.startsWith("> ") : kind === "bullet" ? /^[-*] /.test(line) : /^\d{1,3}\. /.test(line);
+    // All already started that way: the starts come off. Otherwise any other start is swapped for this one.
+    const off = lines.every(has);
+    const changed = lines.map((line, index) => {
+      const bare = line.replace(BLOCK_START, "");
+      if (off) return bare;
+      return (kind === "quote" ? "> " : kind === "bullet" ? "- " : `${index + 1}. `) + bare;
+    });
+    const joined = changed.join("\n");
+    const value = current.slice(0, from) + joined + current.slice(to);
+    // A cursor stays after the line's start; a selection covers the lines.
+    if (start === end) {
+      const shift = changed[0].length - lines[0].length;
+      const at = Math.max(from, start + shift);
+      return commit(value, at, at);
+    }
+    commit(value, from, from + joined.length);
+  }
+
   useImperativeHandle(ref, () => ({
     focus: () => {
       box.current?.focus();
@@ -221,6 +318,7 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
       commit(text.current.slice(0, start) + value + text.current.slice(end), start + value.length);
     },
     wrap,
+    block,
     setText: (value) => {
       undo.current = [];
       redo.current = [];
@@ -229,6 +327,13 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
       report.current(value, value.length);
     },
   }));
+
+  // A mention just picked is marked once the text with it has been drawn.
+  const mentionKey = mentions?.join("\n") ?? "";
+  useLayoutEffect(() => {
+    const at = readSelection() ?? selection.current;
+    draw(text.current, at.start, at.end);
+  }, [mentionKey]);
 
   // React's onBeforeInput is a different event, without `inputType`.
   const beforeInput = useRef<(event: InputEvent) => void>(() => {});
@@ -258,12 +363,23 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
   useLayoutEffect(() => {
     const onSelection = () => {
       const at = readSelection();
+      const current = window.getSelection();
+      reportSelect.current?.(
+        at && at.start !== at.end && current?.rangeCount ? current.getRangeAt(0).getBoundingClientRect() : null,
+      );
       if (!at) return;
       selection.current = at;
       reportCaret.current?.(at.end);
     };
+    // A selection scrolled away would leave its bar behind.
+    const onScroll = () => reportSelect.current?.(null);
+    const root = box.current;
     document.addEventListener("selectionchange", onSelection);
-    return () => document.removeEventListener("selectionchange", onSelection);
+    root?.addEventListener("scroll", onScroll);
+    return () => {
+      document.removeEventListener("selectionchange", onSelection);
+      root?.removeEventListener("scroll", onScroll);
+    };
   }, []);
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -281,7 +397,8 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
     }
     // The shortcuts WhatsApp Web has for its formatting.
     const marks: Record<string, string> = { b: "*", i: "_" };
-    const shifted: Record<string, string> = { x: "~", m: "```" };
+    // Signal Desktop's shortcut for a spoiler.
+    const shifted: Record<string, string> = { x: "~", m: "```", ...(spoilers ? { b: "||" } : {}) };
     const mark = event.shiftKey ? shifted[key] : marks[key];
     // Ctrl+Alt+Shift+M is the app's mute, not monospace.
     if (mod && mark && !event.altKey) {

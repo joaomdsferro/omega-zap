@@ -48,7 +48,18 @@ Everything Omega Zap does today, network by network. For what is still missing, 
   phone both ways; on Signal they change this computer only. Cleared messages don't come back when
   history is fetched again.
 - **Block.** Block or unblock someone from the chat menu, the list's right-click menu or their contact
-  info. A blocked chat shows **Unblock** in place of the message box. WhatsApp only.
+  info. A blocked chat shows **Unblock** in place of the message box. On both networks the block
+  reaches your phone, and blocks made on the phone show here; nothing from a blocked person (or
+  blocked Signal group) arrives.
+- **Disappearing messages** (Signal). A chat with a timer shows it beside its name, and each message
+  that will go carries a small timer. Yours count down from sending, theirs from when you read them
+  (here or on the phone), and then they're wiped from this computer. **⋮ → Disappearing messages**
+  sets the timer of a chat with one person, from 30 seconds to 4 weeks, or turns it off; a group's
+  timer is still changed from the phone. Changes show as a line in the conversation.
+- **Message requests** (Signal). Someone you don't know writing first lands as a request: the
+  message box makes way for **Accept**, **Delete** and **Block**, and they aren't told you read
+  their messages, nor see you typing, until you accept or reply. Answers given on the phone apply
+  here too. Chats from before this computer was linked are never requests.
 - **Exit group.** From the chat menu, the list or group info. Only the group's admins are told. The
   chat stays, read-only, until you delete it. WhatsApp only.
 - **Pinned messages.** Messages pinned in a WhatsApp chat show in a bar over the conversation, one at a
@@ -63,19 +74,22 @@ Everything Omega Zap does today, network by network. For what is still missing, 
   A contact card shows the name and number, and **Message** opens a chat when the number has
   WhatsApp. WhatsApp only.
 - **Search.** The sidebar search finds chats and then messages across every chat; **Ctrl+F** searches
-  inside a chat and marks the words. Case and accents are ignored.
+  inside a chat and marks the words, through all of its history on this computer, not only what is
+  loaded. On WhatsApp, a chat whose older messages are still on the phone is fetched first, and the
+  bar says more may be found as they arrive. Case and accents are ignored, and a
+  name finds the messages that mention that person.
 - **New chat.** Your contacts A to Z, and yourself. On WhatsApp you can also type a full phone number.
 - **Starred messages** from every chat under **⋮ → Starred messages**. WhatsApp stars sync with the
   phone; Signal's stay on this computer.
 
 ## Typing and online
 
-WhatsApp only, for now.
-
 - **Typing.** Someone typing or recording shows in the chat list, with a tinted row, a ring around their
   picture and pulsing dots, and in the chat's header. In a group it names who. It goes away when they
-  stop or their message arrives.
+  stop or their message arrives. On Signal too, unless **Typing indicators** is off on your phone,
+  which also stops yours being sent, as in Signal.
 - **Online and last seen** show in the header of the chat you have open, when the person shares them.
+  WhatsApp only: Signal doesn't share them.
 - **What others see of you.** "typing…" while you write, which **Settings → Privacy → Show when I'm
   typing** turns off. You show as online only while the Omega Zap window is in front, and go offline
   10 seconds after it loses focus or closes, so your phone keeps ringing while the app sits in the tray.
@@ -90,7 +104,10 @@ WhatsApp only, for now.
 - **Apple emoji**, as WhatsApp Web and Signal Desktop draw them, with an emoji and characters panel and
   `:name` suggestions while typing. The Slack and GitHub shortcodes work too: `:laughing`, `:+1`, and
   closing one with a colon (`:fire:`) puts the emoji in at once.
-- **Mentions** show the person's name.
+- **Mentions** show the person's name. In a group, `@` offers its members (type to narrow, ↑↓ and
+  Enter or Tab to pick, Esc to keep the `@`); the people picked are told, on WhatsApp in texts and
+  captions, on Signal in texts. On WhatsApp the list starts with **Everyone** (`@all`, also found by
+  `@everyone`, `@todos`), which tells the whole group; Signal has no such mention.
 - **Replies**: clicking a quote jumps to the quoted message.
 - **Reactions** on both networks. Hover a message to react. Each emoji shows its own count, yours
   highlighted; click them to see who reacted, and to take yours back.
@@ -108,12 +125,45 @@ WhatsApp only, for now.
   server is asked for again from the phone that sent it.
 - **Albums**: four or more photos in a row from the same person show as one grid, as on WhatsApp.
 - **Sending files**: press **+**, drop files on the conversation, or paste a picture. Up to 100 MB.
+- **Voice messages** (WhatsApp): the microphone button records, with the time and a live waveform.
+  Pause to listen back, then go on or send; **Escape** or the bin throws it away, **Enter** or the
+  send button sends it. A send that fails keeps the recording, to send again. The chat sees
+  "recording audio…" meanwhile. Leaving the chat throws the recording away. **Settings → Voice
+  messages** picks the microphone (the system's by default; an unplugged one falls back to it).
 - **Stickers** (WhatsApp): the emoji panel's **Stickers** tab has Recent (what you sent, here or on
   the phone), Favorites (in sync with the phone both ways) and your packs. **+** (or **Ctrl+V** with the tab open) turns a picture or
   GIF into a sticker, makes a pack of your own, or adds packs from WhatsApp's sticker store. Packs
-  installed on the phone are not shared with linked devices, so they can't show here. Right-click a
+  installed on the phone are not shared with linked devices, so they can't show here on their own:
+  share a pack in a chat from the phone (e.g. to yourself) and its message has **Add to stickers**,
+  which makes it a pack here, with its name and order (and from there, one for Signal). Right-click a
   sticker, or open a sticker message's menu, to star it or add it to a pack. The search box finds
   stickers on KLIPY; they are made into WhatsApp stickers as they are sent.
+- **One sticker library for the app**: stickers, packs and GIFs are kept on this computer (encrypted),
+  shared by both WhatsApp accounts and Signal, and stay when an account is unlinked. Each sticker is
+  downloaded once and kept, so packs outlive WhatsApp's servers. The rail's **Stickers** button opens
+  it on a screen of its own: Recent, Favorites and every pack on the left, the open one large on the
+  right with where it is on WhatsApp, Signal (add or update it there) and Telegram (later). Rename or
+  delete packs, star stickers, drag them to reorder a pack of yours or onto another pack, search by
+  pack name or emoji, add packs from WhatsApp's store, and see the GIFs you sent or made.
+- **Making stickers**: **New** (or **Add** in a pack) opens the sticker editor. Drop, paste or choose
+  a picture, a GIF or a short video; drag and zoom it in the square (or **Whole** / **Fill**), add a
+  white outline and a caption on top or at the bottom, and for a GIF or video, pick the part to keep
+  (up to 10 seconds). Choose its emoji and the pack (or a new one). The preview is live; the sticker
+  is made as a WebP within WhatsApp's sizes, animated when the source moves.
+- **Making GIFs**: the editor's **GIF** switch (or **Make a GIF** under GIFs) makes a GIF from a GIF
+  or a short video: kept whole at its own shape, with a caption and the part to keep (up to 10
+  seconds). It is made as WhatsApp sends GIFs, an H.264 mp4 at most 480 pixels a side that plays on a
+  loop, and kept with the GIFs, under Recent, to send from any WhatsApp chat.
+- **Your WhatsApp stickers on Signal**: in a Signal chat the **Stickers** tab shows the same library
+  (the personal WhatsApp account's, or the business one's when only it is linked). **Add to Signal**
+  beside Favorites or a pack, or **Add all**, makes it a Signal pack (still WebP stickers stay as they
+  are; animated ones become APNG within Signal's 300 KB, at their own speed) and installs it on
+  your phone, so the same stickers are in Signal there too. Stickers from those packs go as Signal
+  stickers, which anyone can add; the others go as pictures until their pack is on Signal. A pack
+  that changed on WhatsApp shows **Update on Signal**: Signal packs can't change, so it is made again
+  and replaces the old one on the phone. The copy button gives the pack's signal.art link.
+  Stickers whose WhatsApp address expired (old favorites and recents) are fetched again: a store
+  pack's from the store, others from a chat that has them, whose sender's phone uploads them again.
 - **GIFs** (WhatsApp): the **GIFs** tab searches KLIPY and shows what is trending and the GIFs you
   sent.
 - **Link cards** for links that come with one, and for links that don't (fetched from the page's own
@@ -138,10 +188,10 @@ WhatsApp only, for now.
 ## Not done yet
 
 - Windows and macOS builds
-- Recording voice messages
-- Signal stickers and GIFs (receiving works)
+- Recording voice messages on Signal
+- Signal GIFs, and Signal's own sticker packs from the phone (receiving works)
 - Editing captions from this computer; Signal pinned messages
 - An app lock (a password for the stored data)
 - More than one account per network, WhatsApp Business, Telegram
-- Signal: typing indicators, starting a chat by phone number (saved contacts work), fetching history
+- Signal: changing a group's disappearing-message timer, starting a chat by phone number (saved contacts work), fetching history
   older than the link

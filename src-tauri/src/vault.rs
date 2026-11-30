@@ -1,8 +1,8 @@
 //! Encryption of what is kept on disk: the chat stores, downloaded files,
 //! profile pictures and the session databases.
 //!
-//! One random key, kept in the desktop's keyring (or, where there is none, in
-//! a file only we can read), and from it one key per file. A file is a header
+//! One random key, kept in the desktop's keyring or the macOS Keychain (or,
+//! where there is neither, in a file only we can read), and from it one key per file. A file is a header
 //! (magic and a random salt) and then 64 KiB chunks, each sealed with
 //! AES-256-GCM under its index, the last one marked as last: chunks cannot be
 //! reordered, dropped or cut short unnoticed, and a part of a video is read
@@ -82,6 +82,9 @@ pub fn open(dir: &Path) -> Result<&'static Vault, String> {
             if vault.open_bytes(&check).ok().as_deref() != Some(CHECK) {
                 return Err("The storage key does not open this data. Was the keyring reset?".into());
             }
+            if marker.store == KeyStore::File && keyring::TAKES_OVER_FILE {
+                move_to_keyring(dir, &marker_path, marker, &key);
+            }
             vault
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -105,6 +108,25 @@ pub fn open(dir: &Path) -> Result<&'static Vault, String> {
         Err(e) => return Err(format!("could not read {MARKER_FILE}: {e}")),
     };
     Ok(VAULT.get_or_init(|| vault))
+}
+
+/// Moves a key kept in a file into the keyring, where the file was only a
+/// fallback (macOS builds made before Keychain support). The file goes last,
+/// so a failure halfway leaves a key that still opens the data.
+fn move_to_keyring(dir: &Path, marker_path: &Path, marker: Marker, key: &[u8; 32]) {
+    if let Err(e) = keyring::save(key) {
+        log::warn!("the storage key stays in a file: {e}");
+        return;
+    }
+    let marker = Marker { store: KeyStore::Keyring, ..marker };
+    if let Err(e) = write_private(marker_path, &serde_json::to_vec(&marker).expect("the marker serializes")) {
+        log::warn!("could not save {MARKER_FILE}: {e}");
+        return;
+    }
+    match fs::remove_file(dir.join(KEY_FILE)) {
+        Ok(()) => log::info!("the storage key moved into the keyring"),
+        Err(e) => log::warn!("the storage key is in the keyring, but {KEY_FILE} stays: {e}"),
+    }
 }
 
 /// Seals, in the background, every file written before encryption under
@@ -266,6 +288,30 @@ impl Vault {
         set_private(&out)?;
         writer.write_all(&self.read(path)?)?;
         Ok(out)
+    }
+
+    /// A decrypted copy of a file kept in `dir`, the user's own folder, as
+    /// `name`, or as "name (2)" and so on when that is taken. Returns where it went.
+    pub fn save_copy(&self, path: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+        let plain = self.read(path)?;
+        fs::create_dir_all(dir)?;
+        let name = name.replace(['/', '\\'], "_");
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+            _ => (name.clone(), String::new()),
+        };
+        for n in 1.. {
+            let out = dir.join(if n == 1 { name.clone() } else { format!("{stem} ({n}){ext}") });
+            match OpenOptions::new().write(true).create_new(true).open(&out) {
+                Ok(mut file) => {
+                    file.write_all(&plain)?;
+                    return Ok(out);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
 
     /// Seals a file in place, streaming, if it is not sealed yet.
@@ -575,10 +621,16 @@ mod keyring {
 
     use secret_service::{EncryptionType, SecretService};
 
-    const ATTRS: [(&str, &str); 2] = [("application", "rocks.omegazap.desktop"), ("purpose", "storage-key")];
+    const ATTRS: [(&str, &str); 2] = [("application", crate::account::IDENTIFIER), ("purpose", "storage-key")];
+    /// Where builds before the identifier changed kept it.
+    const OLD_ATTRS: [(&str, &str); 2] = [("application", crate::account::OLD_IDENTIFIER), ("purpose", "storage-key")];
 
-    fn attrs() -> HashMap<&'static str, &'static str> {
-        ATTRS.into_iter().collect()
+    /// A key in a file means the keyring was not there at the first start;
+    /// asking again at every start could block on a desktop without one.
+    pub const TAKES_OVER_FILE: bool = false;
+
+    fn attrs(pairs: [(&'static str, &'static str); 2]) -> HashMap<&'static str, &'static str> {
+        pairs.into_iter().collect()
     }
 
     pub fn load() -> Result<[u8; 32], String> {
@@ -588,18 +640,42 @@ mod keyring {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
-            match tauri::async_runtime::block_on(get()) {
+            match tauri::async_runtime::block_on(get(ATTRS)) {
                 Ok(Some(key)) => return Ok(key),
-                Ok(None) => return Err("The storage key is missing from the keyring.".into()),
+                Ok(None) => return take_old(),
                 Err(e) => last = e,
             }
         }
         Err(format!("Could not read the storage key from the keyring: {last}"))
     }
 
-    async fn get() -> Result<Option<[u8; 32]>, String> {
+    /// Moves the key kept under the old identifier to the new one, removing
+    /// the old item only once the new one reads back.
+    fn take_old() -> Result<[u8; 32], String> {
+        let Some(key) = tauri::async_runtime::block_on(get(OLD_ATTRS))? else {
+            return Err("The storage key is missing from the keyring.".into());
+        };
+        if let Err(e) = save(&key) {
+            log::warn!("the storage key stays under the old name: {e}");
+            return Ok(key);
+        }
+        let removed = tauri::async_runtime::block_on(async {
+            let service = SecretService::connect(EncryptionType::Dh).await.map_err(|e| e.to_string())?;
+            let found = service.search_items(attrs(OLD_ATTRS)).await.map_err(|e| e.to_string())?;
+            for item in found.unlocked.iter().chain(&found.locked) {
+                item.delete().await.map_err(|e| e.to_string())?;
+            }
+            Ok::<(), String>(())
+        });
+        if let Err(e) = removed {
+            log::warn!("could not remove the storage key under the old name: {e}");
+        }
+        Ok(key)
+    }
+
+    async fn get(pairs: [(&'static str, &'static str); 2]) -> Result<Option<[u8; 32]>, String> {
         let service = SecretService::connect(EncryptionType::Dh).await.map_err(|e| e.to_string())?;
-        let found = service.search_items(attrs()).await.map_err(|e| e.to_string())?;
+        let found = service.search_items(attrs(pairs)).await.map_err(|e| e.to_string())?;
         let item = match (found.unlocked.into_iter().next(), found.locked.into_iter().next()) {
             (Some(item), _) => item,
             (None, Some(item)) => {
@@ -620,21 +696,81 @@ mod keyring {
                 collection.unlock().await.map_err(|e| e.to_string())?;
             }
             collection
-                .create_item("Omega Zap storage key", attrs(), key, true, "application/octet-stream")
+                .create_item("Omega Zap storage key", attrs(ATTRS), key, true, "application/octet-stream")
                 .await
                 .map_err(|e| e.to_string())?;
             Ok::<(), String>(())
         })?;
         // Read back, so a keyring that silently drops it is not trusted.
-        match tauri::async_runtime::block_on(get()) {
+        match tauri::async_runtime::block_on(get(ATTRS)) {
             Ok(Some(stored)) if &stored == key => Ok(()),
             _ => Err("the keyring did not keep the key".into()),
         }
     }
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"))))]
+#[cfg(target_os = "macos")]
 mod keyring {
+    //! The login Keychain, as a generic password. The item trusts the app that
+    //! made it; a build signed differently (every unsigned build) is let in by
+    //! the user once, through the system's prompt.
+
+    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+
+    use crate::account::{IDENTIFIER as SERVICE, OLD_IDENTIFIER as OLD_SERVICE};
+
+    const ACCOUNT: &str = "storage-key";
+    /// errSecItemNotFound
+    const NOT_FOUND: i32 = -25300;
+
+    /// A key left in a file by an older build moves here.
+    pub const TAKES_OVER_FILE: bool = true;
+
+    pub fn load() -> Result<[u8; 32], String> {
+        match read(SERVICE)? {
+            Some(key) => Ok(key),
+            None => take_old(),
+        }
+    }
+
+    fn read(service: &str) -> Result<Option<[u8; 32]>, String> {
+        match get_generic_password(service, ACCOUNT) {
+            Ok(secret) => Ok(Some(secret.try_into().map_err(|_| "the storage key in the Keychain is damaged")?)),
+            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Err(e) => Err(format!("Could not read the storage key from the Keychain: {e}")),
+        }
+    }
+
+    /// Moves the key kept under the old identifier to the new one, removing
+    /// the old item only once the new one reads back.
+    fn take_old() -> Result<[u8; 32], String> {
+        let Some(key) = read(OLD_SERVICE)? else {
+            return Err("The storage key is missing from the Keychain.".into());
+        };
+        if let Err(e) = save(&key) {
+            log::warn!("the storage key stays under the old name: {e}");
+            return Ok(key);
+        }
+        if let Err(e) = delete_generic_password(OLD_SERVICE, ACCOUNT) {
+            log::warn!("could not remove the storage key under the old name: {e}");
+        }
+        Ok(key)
+    }
+
+    pub fn save(key: &[u8; 32]) -> Result<(), String> {
+        set_generic_password(SERVICE, ACCOUNT, key).map_err(|e| format!("the Keychain refused the key: {e}"))?;
+        // Read back, so a Keychain that silently drops it is not trusted.
+        match read(SERVICE) {
+            Ok(Some(stored)) if &stored == key => Ok(()),
+            _ => Err("the Keychain did not keep the key".into()),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod keyring {
+    pub const TAKES_OVER_FILE: bool = false;
+
     pub fn load() -> Result<[u8; 32], String> {
         Err("There is no keyring support on this system.".into())
     }
@@ -714,6 +850,23 @@ mod tests {
         assert!(w.write_all(b"more").is_err());
         w.finish().unwrap();
         assert_eq!(v.read(&path).unwrap(), b"second try");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_copies_take_a_free_name() {
+        let v = vault();
+        let dir = std::env::temp_dir().join(format!("oz-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sealed = dir.join("sealed");
+        fs::write(&sealed, v.seal_bytes(b"sheet")).unwrap();
+        let out = dir.join("out");
+        assert_eq!(v.save_copy(&sealed, &out, "Report.xlsx").unwrap(), out.join("Report.xlsx"));
+        assert_eq!(v.save_copy(&sealed, &out, "Report.xlsx").unwrap(), out.join("Report (2).xlsx"));
+        assert_eq!(v.save_copy(&sealed, &out, "notes").unwrap(), out.join("notes"));
+        assert_eq!(v.save_copy(&sealed, &out, "notes").unwrap(), out.join("notes (2)"));
+        assert_eq!(fs::read(out.join("Report (2).xlsx")).unwrap(), b"sheet");
         fs::remove_dir_all(&dir).unwrap();
     }
 

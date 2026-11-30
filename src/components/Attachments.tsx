@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, RefObject } from "react";
 import type { Attachment, Message } from "../backend";
+import { streamUrl } from "../lib/files";
 import { formatFileSize } from "../lib/format";
+import { useSettings } from "../settings/settings";
 import { AudioPlayer } from "./AudioPlayer";
 import { FileIcon, PlayIcon } from "./Icons";
+import { VideoPlayer } from "./VideoPlayer";
 
 export type LoadMedia = (message: Message, index?: number) => Promise<string>;
 
@@ -12,6 +15,9 @@ const VIDEO_PRELOAD_BYTES = 8 * 1024 * 1024;
 /** The largest a single photo or video is drawn, in pixels. */
 const SINGLE_MAX_WIDTH = 330;
 const SINGLE_MAX_HEIGHT = 340;
+/** A sticker's box, as WhatsApp draws it and with the compact-media setting. */
+const STICKER_PX = 190;
+const COMPACT_STICKER_PX = 144;
 /** An album grid shows this many tiles; the last one counts the rest. */
 const GRID_TILES = 4;
 
@@ -33,6 +39,12 @@ const DEFAULT_FRAME_SECONDS = 1 / 15;
  * while one plays, the other waits on its first frame, and they swap as soon
  * as the last frame is on screen. Waiting out that frame lets the player
  * reach its end first, and the end is what goes black.
+ *
+ * It only plays while on screen with the window showing. Each turn seeks the
+ * waiting copy back to its first frame, and in WebKitGTK 2.54 that frame waits
+ * for the page's main thread to draw it; if the page closes another video at
+ * that moment, both wait on each other and the window stops responding for
+ * good. GIFs left looping for hours made that rare collision a matter of time.
  */
 export function GifVideo({ src, className, wrapperClassName, style, onError }: {
   src: string;
@@ -46,8 +58,20 @@ export function GifVideo({ src, className, wrapperClassName, style, onError }: {
   const [front, setFront] = useState(0);
   const shown = useRef(0);
   const frame = useRef(DEFAULT_FRAME_SECONDS);
+  const wrapper = useRef<HTMLSpanElement>(null);
+  const active = useOnScreen(wrapper);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
+  useEffect(() => {
+    const video = copies[shown.current].current;
+    if (!video) return;
+    if (active) void video.play().catch(() => {});
+    else video.pause();
+  }, [active]);
 
   function swap() {
+    if (!activeRef.current) return;
     const current = copies[shown.current].current;
     const next = copies[1 - shown.current].current;
     if (!current || !next) return;
@@ -75,7 +99,7 @@ export function GifVideo({ src, className, wrapperClassName, style, onError }: {
   }
 
   return (
-    <span className={`grid ${wrapperClassName}`}>
+    <span ref={wrapper} className={`grid ${wrapperClassName}`}>
       {copies.map((ref, index) => (
         <video
           key={index}
@@ -85,7 +109,6 @@ export function GifVideo({ src, className, wrapperClassName, style, onError }: {
           onLoadedData={(event) => index === 0 && watch(event.currentTarget)}
           // Where frames cannot be followed, the end is the cue.
           onEnded={(event) => event.currentTarget === copies[shown.current].current && swap()}
-          autoPlay={index === 0}
           muted
           playsInline
           preload="auto"
@@ -95,6 +118,25 @@ export function GifVideo({ src, className, wrapperClassName, style, onError }: {
       ))}
     </span>
   );
+}
+
+/** True while the element is on screen and the window is showing. */
+function useOnScreen(el: RefObject<Element | null>) {
+  const [onScreen, setOnScreen] = useState(false);
+  const [showing, setShowing] = useState(() => !document.hidden);
+  useEffect(() => {
+    const node = el.current;
+    if (!node) return;
+    const observer = new IntersectionObserver((entries) => setOnScreen(entries[entries.length - 1].isIntersecting));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [el]);
+  useEffect(() => {
+    const update = () => setShowing(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  return onScreen && showing;
 }
 
 export function plays(attachment: Attachment) {
@@ -119,9 +161,19 @@ export function useNear(el: RefObject<Element | null>, margin = "600px 0px") {
 
 /**
  * Fetches an attachment once `wanted`; null while it loads, "failed" when it can't.
- * With `blob`, the file is read into memory first: WebKitGTK's video and audio
- * players refuse the app's own `media://` scheme but play a `blob:` URL.
+ * With `blob`, the file is for a video or audio player, which refuses the
+ * app's own `media://` scheme: it is streamed where the app serves files over
+ * http, and otherwise read into memory for a `blob:` URL.
  */
+/** Marks a photo or video sent in HD, in its bottom-left corner as WhatsApp does. */
+export function HdBadge() {
+  return (
+    <span className="pointer-events-none absolute bottom-1.5 left-1.5 rounded bg-black/50 px-1.5 text-[11px] font-semibold text-white">
+      HD
+    </span>
+  );
+}
+
 export function useMediaUrl(message: Message, index: number, loadMedia: LoadMedia | undefined, wanted: boolean, blob = false) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -132,6 +184,8 @@ export function useMediaUrl(message: Message, index: number, loadMedia: LoadMedi
     loadMedia(message, index)
       .then(async (loaded) => {
         if (!blob) return loaded;
+        const streamed = await streamUrl(loaded);
+        if (streamed) return streamed;
         const response = await fetch(loaded);
         if (!response.ok) throw new Error(`media answered ${response.status}`);
         objectUrl = URL.createObjectURL(await response.blob());
@@ -144,7 +198,8 @@ export function useMediaUrl(message: Message, index: number, loadMedia: LoadMedi
       alive = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [message.id, index, loadMedia, wanted, blob]);
+    // An HD copy that comes later swaps the file.
+  }, [message.id, message.hd, index, loadMedia, wanted, blob]);
   return loadMedia ? url : "failed";
 }
 
@@ -186,23 +241,25 @@ function Tile({ message, index, attachment, loadMedia, onOpen, single, more }: T
   const [broken, setBroken] = useState(false);
   const ready = url && url !== "failed" && !broken;
   const name = label(attachment);
+  const { settings } = useSettings();
 
   const { width: w, height: h } = attachment;
+  // A GIF grows to the full size, as on WhatsApp, unless media is kept compact.
+  const grows = attachment.kind === "gif" && !settings.compactMedia;
   const sized =
     single && w && h
-      ? { width: Math.round(w * Math.min(SINGLE_MAX_WIDTH / w, SINGLE_MAX_HEIGHT / h, 1)), aspectRatio: `${w} / ${h}` }
+      ? { width: Math.round(w * Math.min(SINGLE_MAX_WIDTH / w, SINGLE_MAX_HEIGHT / h, grows ? Infinity : 1)), aspectRatio: `${w} / ${h}` }
       : undefined;
 
   let body;
   if (ready && isVideo && playing && single) {
     body = (
-      <video
+      <VideoPlayer
         src={url}
         onError={() => setBroken(true)}
-        controls
-        autoPlay
-        playsInline
-        className="block h-full w-full bg-black object-contain"
+        onOpen={onOpen}
+        className="h-full w-full"
+        videoClassName="h-full w-full object-contain"
       />
     );
   } else if (ready && video && attachment.kind === "gif") {
@@ -269,6 +326,7 @@ function Tile({ message, index, attachment, loadMedia, onOpen, single, more }: T
               <PlayIcon size={28} />
             </span>
           ) : null}
+          {isVideo && message.hd ? <HdBadge /> : null}
           {attachment.kind === "gif" ? (
             <span className="absolute bottom-1.5 left-1.5 rounded bg-black/50 px-1.5 text-[11px] font-medium text-white">GIF</span>
           ) : null}
@@ -329,8 +387,10 @@ function Album({ message, items, loadMedia, onOpen }: {
 function Sticker({ message, index, loadMedia }: { message: Message; index: number; loadMedia?: LoadMedia }) {
   const box = useRef<HTMLDivElement>(null);
   const url = useMediaUrl(message, index, loadMedia, useNear(box));
+  const { settings } = useSettings();
+  const size = settings.compactMedia ? COMPACT_STICKER_PX : STICKER_PX;
   return (
-    <div ref={box} className="mb-1 flex h-36 w-36 items-center justify-center">
+    <div ref={box} className="mb-1 flex items-center justify-center" style={{ width: size, height: size }}>
       {url && url !== "failed" ? (
         <img src={url} alt="Sticker" draggable={false} className="max-h-full max-w-full object-contain" />
       ) : (

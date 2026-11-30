@@ -7,7 +7,7 @@ import type { LoadMedia } from "./Attachments";
 import { Avatar } from "./Avatar";
 import { DangerRow, MuteSwitch, Row, Section, Thumb } from "./ContactInfo";
 import { openLink } from "./LinkCard";
-import { AddPersonIcon, BackIcon, ChevronDownIcon, EditIcon, ExitIcon, FileIcon, SearchIcon, StarIcon, TrashIcon } from "./Icons";
+import { AddPersonIcon, BackIcon, ChevronDownIcon, ClockIcon, EditIcon, ExitIcon, FileIcon, GroupIcon, SearchIcon, StarIcon, TrashIcon } from "./Icons";
 import { PopupMenu } from "./PopupMenu";
 
 /** WhatsApp's limits on a group's name and description. */
@@ -189,6 +189,25 @@ export function GroupInfo({ load, loadDetails, loadMedia, onClose, onJump, onOpe
                   {new Date(group.createdAt).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" })}
                 </p>
               ) : null}
+            </Section>
+          ) : null}
+
+          {group.permissions && !group.left ? (
+            <Section>
+              <h4 className="px-3 pb-1 text-[14px] text-(--text-secondary)">Permissions</h4>
+              <InfoRow icon={<EditIcon size={20} />} label="Edit group info" value={group.infoLocked ? "Only admins" : "All members"} />
+              <InfoRow icon={<AddPersonIcon size={20} />} label="Add members" value={group.permissions.addLocked ? "Only admins" : "All members"} />
+              {group.permissions.invited > 0 ? (
+                <InfoRow
+                  icon={<ClockIcon size={20} />}
+                  label="Invited"
+                  value={`${group.permissions.invited} ${group.permissions.invited === 1 ? "person" : "people"}`}
+                />
+              ) : null}
+              {group.permissions.requesting.length ? (
+                <InfoRow icon={<GroupIcon size={20} />} label="Requests to join" value={group.permissions.requesting.join(", ")} />
+              ) : null}
+              <p className="px-3 pt-1 text-[12.5px] text-(--text-secondary)">Change these, or answer requests, in Signal on your phone.</p>
             </Section>
           ) : null}
 
@@ -500,5 +519,16 @@ function MemberRow({
         </button>
       ) : null}
     </li>
+  );
+}
+
+/** A setting shown, not changed here: what it is and how it stands. */
+function InfoRow({ icon, label, value }: { icon: ReactNode; label: string; value: string }) {
+  return (
+    <div className="flex items-center gap-5 px-3 py-3">
+      <span className="text-(--text-secondary)">{icon}</span>
+      <span className="flex-1 text-[15px] text-(--text-primary)">{label}</span>
+      <span className="min-w-0 truncate text-right text-[14px] text-(--text-secondary)">{value}</span>
+    </div>
   );
 }

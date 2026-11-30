@@ -11,27 +11,6 @@ const SHORT_LINK_HOSTS: [&str; 4] = ["vm.tiktok.com", "vt.tiktok.com", "www.tikt
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0";
 
-/// Whether Instagram's player for a post (`https://www.instagram.com/reel/<id>/embed/`)
-/// plays the video. For many, mostly over the music in them, it only shows a
-/// picture that links to the site.
-#[tauri::command]
-pub async fn instagram_embed_plays(url: String) -> Result<bool, String> {
-    if !url.starts_with("https://www.instagram.com/") {
-        return Err(format!("Not an Instagram player: {url}"));
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let page = ureq::get(&url)
-            .header("User-Agent", USER_AGENT)
-            .header("Sec-Fetch-Dest", "iframe")
-            .call()
-            .and_then(|mut response| response.body_mut().read_to_string())
-            .map_err(|e| format!("Could not ask Instagram about {url}: {e}"))?;
-        Ok(!page.contains("WatchOnInstagram"))
-    })
-    .await
-    .map_err(|e| format!("Could not ask Instagram: {e}"))?
-}
-
 /// Follows a short share link and returns the address it leads to.
 #[tauri::command]
 pub async fn resolve_short_link(url: String) -> Result<String, String> {
@@ -178,4 +157,61 @@ mod tests {
         assert_eq!(video.url, "https://v/vid/avc1/1280x720/b.mp4");
         assert_eq!((video.width, video.height), (1920, 1080));
     }
+}
+
+/// A web browser on this computer, for a video that only plays on its own site.
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Browser {
+    /// Its desktop entry, as `open_in_browser` takes it.
+    pub id: String,
+    pub name: String,
+    /// The one links open in.
+    pub default: bool,
+}
+
+/// The browsers that open web links, the default first.
+#[tauri::command]
+pub fn browsers() -> Vec<Browser> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::gio::prelude::{AppInfoExt, Cast};
+        let default = gtk::gio::AppInfo::default_for_type("x-scheme-handler/https", false).and_then(|app| app.id());
+        // Other apps take web links too (a chat app's own window), so only true browsers.
+        let browser = |app: &gtk::gio::AppInfo| {
+            app.downcast_ref::<gtk::gio::DesktopAppInfo>()
+                .and_then(|desktop| desktop.categories())
+                .is_some_and(|categories| categories.split(';').any(|c| c == "WebBrowser"))
+        };
+        let mut list: Vec<Browser> = gtk::gio::AppInfo::all()
+            .into_iter()
+            .filter(|app| app.should_show() && (browser(app) || app.id() == default))
+            .filter_map(|app| {
+                let id = app.id()?.to_string();
+                Some(Browser { default: default.as_deref() == Some(id.as_str()), name: app.display_name().to_string(), id })
+            })
+            .collect();
+        list.sort_by(|a, b| b.default.cmp(&a.default).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        list.dedup_by(|a, b| a.id == b.id);
+        list
+    }
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
+/// Opens a web page in one browser: `id` as `browsers` named it.
+#[tauri::command]
+pub fn open_in_browser(id: String, url: String) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err(format!("Not a web page: {url}"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::gio::prelude::AppInfoExt;
+        let app = gtk::gio::DesktopAppInfo::new(&id).ok_or_else(|| format!("No browser called {id}"))?;
+        app.launch_uris(&[url.as_str()], None::<&gtk::gio::AppLaunchContext>)
+            .map_err(|e| format!("Could not open {}: {e}", app.display_name()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(format!("Can't pick the browser here: {id}"))
 }

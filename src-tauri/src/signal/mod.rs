@@ -2,17 +2,19 @@
 //! The bridge owns the protocol and its keys; this side keeps the chat list.
 
 pub mod commands;
+mod release_notes;
+mod stickers;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager as _};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
@@ -21,7 +23,7 @@ use base64::Engine as _;
 use crate::account::{AccountState, AccountStatus, Me, OutgoingFile, OutgoingLink, lock, render_qr, secure_dir};
 use crate::store::{
     ChatStore, ChatSummary, History, ContactDto, Content, Deletion, Delivery, Incoming, LinkPreview, ListDto, MediaRef, MessageDto, MsgKind,
-    OWN_AVATAR, ReplyRef, StarredDto, StoredMessage, avatar_file, now_ms,
+    OWN_AVATAR, ReplyRef, StarredDto, StoredMessage, ViewOnce, avatar_file, now_ms,
 };
 
 const BRIDGE: &str = "omega-zap-signal";
@@ -36,6 +38,8 @@ pub const AVATAR_DIR: &str = "avatars";
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long after sending a message Signal lets it be edited.
 const EDIT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+/// How often disappearing messages are looked for when none is due sooner.
+const EXPIRY_SWEEP_MS: i64 = 60 * 60 * 1000;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(150);
 /// Uploading a file of up to 100 MB, then sending the message.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -56,7 +60,8 @@ struct Quote {
 pub struct Styled {
     /// The text with its markers taken out.
     pub body: String,
-    /// `{ start, length, style }` over `body`, passed on to the bridge.
+    /// `{ start, length, style }` or `{ start, length, mention }` over `body`,
+    /// passed on to the bridge.
     pub ranges: Vec<serde_json::Value>,
 }
 
@@ -74,7 +79,25 @@ enum BridgeEvent {
     Qr { url: String, ttl_secs: u64 },
     Me { id: String, phone: String, name: Option<String> },
     Contact { id: String, name: String, saved: bool },
-    Group { id: String, name: String },
+    Group {
+        id: String,
+        name: String,
+        /// ACIs; older bridges leave them out.
+        #[serde(default)]
+        members: Vec<String>,
+        /// The rest, except from the imported history.
+        #[serde(default)]
+        details: Option<GroupDetails>,
+    },
+    /// What someone changed in a group, each a line in the chat.
+    GroupChange {
+        chat: String,
+        editor: Option<String>,
+        ts: i64,
+        changes: Vec<crate::store::GroupNote>,
+        #[serde(default)]
+        history: bool,
+    },
     Message {
         chat: String,
         is_group: bool,
@@ -93,9 +116,36 @@ enum BridgeEvent {
         /// How far one of our own messages got, when the history says.
         #[serde(default)]
         delivery: Option<Delivery>,
+        /// Seconds it lasts once seen, in a chat with disappearing messages.
+        #[serde(default)]
+        expires_in: Option<u32>,
+        /// When its countdown started, when the history says.
+        #[serde(default)]
+        expire_start: Option<i64>,
+        /// Its photo or video opens once.
+        #[serde(default)]
+        view_once: bool,
+    },
+    /// A chat's disappearing-message timer; `note` when someone changed it.
+    Timer {
+        chat: String,
+        is_group: bool,
+        sender: String,
+        from_me: bool,
+        ts: i64,
+        secs: u32,
+        note: bool,
+        #[serde(default)]
+        history: bool,
     },
     History { state: String, percent: Option<u32>, error: Option<String> },
-    Receipt { ids: Vec<String>, delivery: Delivery },
+    Receipt {
+        ids: Vec<String>,
+        delivery: Delivery,
+        /// Who sent it; missing from bridges built before it was named.
+        #[serde(default)]
+        sender: Option<String>,
+    },
     /// Messages that were read on another of our devices.
     Read { messages: Vec<ReadRef> },
     Delete {
@@ -126,16 +176,29 @@ enum BridgeEvent {
         #[serde(default)]
         history: bool,
     },
+    Typing { chat: String, is_group: bool, sender: String, active: bool },
+    /// The phone's blocked list: people by ACI, groups by chat id.
+    Blocked { ids: Vec<String>, groups: Vec<String> },
+    /// A view-once message, named by who sent it and when, was opened on
+    /// another of our devices.
+    ViewOnceOpened { sender: String, ts: i64 },
+    /// A message request answered on another device.
+    Responded { chat: String, action: String },
     ProfileKey { id: String },
+    Alias { pni: String, aci: String },
     Avatar { id: u64, picture: Option<String>, error: Option<String> },
     /// A file was uploaded and sent: where it now lives on Signal's CDN.
     Uploaded { id: u64, media: Option<serde_json::Value>, error: Option<String> },
+    /// A pack of stickers is on Signal: its id and key, hex.
+    Pack { id: u64, pack_id: Option<String>, pack_key: Option<String>, error: Option<String> },
     Done { id: u64, error: Option<String> },
 }
 
 struct Bridge {
     child: Child,
     stdin: ChildStdin,
+    /// Reads the bridge's events until its output ends.
+    reader: tauri::async_runtime::JoinHandle<()>,
 }
 
 pub struct SignalManager {
@@ -153,10 +216,26 @@ pub struct SignalManager {
     save_dirty: AtomicBool,
     /// Wakes the refresh / save loop, which otherwise sleeps.
     wake: tokio::sync::Notify,
+    /// Wakes the disappearing-message loop when a countdown may have started.
+    expiry: tokio::sync::Notify,
     avatars_running: AtomicBool,
     next_request: AtomicU64,
     /// Commands the bridge has yet to answer. Only some answers carry a value.
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Option<String>, String>>>>,
+    /// Receipts for messages of ours not stored yet: a group send goes to
+    /// each member in turn, and the first can answer before it is done.
+    /// Each is kept with who sent it, so a group's are still counted per person.
+    early_receipts: Mutex<HashMap<String, Vec<(Delivery, Option<String>)>>>,
+    /// Read receipts for chats read while Signal was offline, as (messages,
+    /// quiet). Sent once it connects, or the phone and the senders never learn.
+    unsent_reads: Mutex<Vec<(Vec<serde_json::Value>, bool)>>,
+    /// When Signal's release notes were last read, and whether they are being read.
+    notes_checked_ms: AtomicI64,
+    notes_running: AtomicBool,
+    /// WhatsApp's stickers made into Signal packs.
+    sticker_packs: Mutex<stickers::Packs>,
+    /// The collections being made into Signal packs right now.
+    stickers_uploading: Mutex<HashSet<String>>,
 }
 
 /// A file extension for an attachment, so it is served and opened as what it is.
@@ -215,6 +294,57 @@ fn media_file_name(media: &MediaRef) -> String {
     }
 }
 
+/// Refuses the "Signal" chat, which only Signal writes to.
+/// A line saying someone set a chat's disappearing-message timer; `sender`
+/// is `None` for us.
+/// What a group is besides its name and members, as the bridge reports it.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GroupDetails {
+    admins: Vec<String>,
+    description: Option<String>,
+    invited: Vec<String>,
+    requesting: Vec<String>,
+    locked: bool,
+    add_locked: bool,
+    timer: u32,
+}
+
+fn timer_note(chat: &str, is_group: bool, sender: Option<String>, id: String, ts: i64, secs: u32) -> Incoming {
+    let from_me = sender.is_none();
+    Incoming {
+        chat: chat.to_string(),
+        is_group,
+        sender,
+        push_name: None,
+        lid_pn_pairs: Vec::new(),
+        message: StoredMessage {
+            from_me,
+            id,
+            ts_ms: ts,
+            author_jid: None,
+            content: Content::timer(secs),
+            status: None,
+            reactions: Vec::new(),
+            wire: None,
+            read_by: Vec::new(),
+            receipts: Vec::new(),
+            starred: false,
+            deleted: None,
+            edited_ms: None,
+            expires_in: None,
+            expires_at_ms: None,
+        },
+    }
+}
+
+fn writable(chat_id: &str) -> Result<(), String> {
+    if chat_id == release_notes::CHAT_ID {
+        return Err("Only Signal can send messages here.".into());
+    }
+    Ok(())
+}
+
 fn bridge_path() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let path = exe.with_file_name(format!("{BRIDGE}{}", std::env::consts::EXE_SUFFIX));
@@ -233,7 +363,6 @@ impl SignalManager {
         let store = linked.then(|| history.load()).flatten().unwrap_or_default();
         Ok(Arc::new(Self {
             app,
-            dir,
             status: Mutex::new(AccountStatus::idle(linked)),
             store: Mutex::new(store),
             history,
@@ -242,9 +371,17 @@ impl SignalManager {
             chats_dirty: AtomicBool::new(false),
             save_dirty: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
+            expiry: tokio::sync::Notify::new(),
             avatars_running: AtomicBool::new(false),
             next_request: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            early_receipts: Mutex::new(HashMap::new()),
+            unsent_reads: Mutex::new(Vec::new()),
+            notes_checked_ms: AtomicI64::new(0),
+            notes_running: AtomicBool::new(false),
+            sticker_packs: Mutex::new(if linked { stickers::Packs::load(&dir) } else { stickers::Packs::default() }),
+            stickers_uploading: Mutex::new(HashSet::new()),
+            dir,
         }))
     }
 
@@ -271,6 +408,42 @@ impl SignalManager {
                         last_save = Instant::now();
                     }
                 }
+            }
+        });
+
+        // Disappearing messages go when their time runs out, sleeping till
+        // the next one is due; at least hourly, for those only on disk.
+        let mgr = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let touched = lock(&mgr.store).sweep_expired(crate::store::now_ms());
+                for (chat, sent) in touched {
+                    let _ = mgr.app.emit("signal://cleared", &chat);
+                    // Signal's own copy goes too, as Signal's apps delete theirs.
+                    let command = serde_json::json!({ "cmd": "forget", "chat": chat, "timestamps": sent });
+                    if let Err(e) = mgr.request(command, SEND_TIMEOUT).await {
+                        log::info!("signal: disappeared messages left in the session store: {e}");
+                    }
+                }
+                mgr.mark_dirty();
+                loop {
+                    let next = lock(&mgr.store).next_expiry();
+                    let wait = next.map_or(EXPIRY_SWEEP_MS, |at| (at - crate::store::now_ms()).clamp(0, EXPIRY_SWEEP_MS));
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(wait as u64)) => break,
+                        _ = mgr.expiry.notified() => {}
+                    }
+                }
+            }
+        });
+
+        // Signal publishes release notes now and then; an app left open for
+        // days still picks them up.
+        let mgr = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+                mgr.check_release_notes();
             }
         });
 
@@ -351,12 +524,14 @@ impl SignalManager {
     }
 
     fn wipe_files(&self) {
+        lock(&self.unsent_reads).clear();
         let names = [
             SESSION_FILE.to_string(),
             format!("{SESSION_FILE}-wal"),
             format!("{SESSION_FILE}-shm"),
             format!("{SESSION_FILE}-journal"),
             LINKED_MARKER.to_string(),
+            release_notes::SEEN_FILE.to_string(),
         ];
         self.history.close();
         for path in names.into_iter().map(|name| self.dir.join(name)).chain(self.history.files()) {
@@ -366,7 +541,7 @@ impl SignalManager {
                 log::warn!("signal: could not remove {}: {e}", path.display());
             }
         }
-        for name in [MEDIA_DIR, AVATAR_DIR] {
+        for name in [MEDIA_DIR, AVATAR_DIR, stickers::MADE_DIR] {
             let dir = self.dir.join(name);
             if dir.exists()
                 && let Err(e) = fs::remove_dir_all(&dir)
@@ -374,7 +549,10 @@ impl SignalManager {
                 log::warn!("signal: could not remove {}: {e}", dir.display());
             }
         }
+        stickers::Packs::remove_file(&self.dir);
+        *lock(&self.sticker_packs) = stickers::Packs::default();
         *lock(&self.store) = ChatStore::default();
+        self.notes_checked_ms.store(0, Ordering::Release);
         self.save_dirty.store(false, Ordering::Release);
         self.chats_dirty.store(true, Ordering::Release);
         self.wake.notify_one();
@@ -406,6 +584,8 @@ impl SignalManager {
             .arg(&session)
             // Read once by the bridge to open its encrypted store.
             .env("OMEGA_ZAP_DB_KEY", key)
+            // Only read while linking.
+            .env("OMEGA_ZAP_DEVICE_NAME", self.app.state::<crate::device_name::DeviceName>().full())
             .env("OMEGA_ZAP_RUNTIME_DIR", crate::vault::runtime_dir().map_err(|e| e.to_string())?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -422,10 +602,8 @@ impl SignalManager {
                 .await
                 .map_err(|e| format!("Could not talk to the Signal bridge: {e}"))?;
         }
-        *slot = Some(Bridge { child, stdin });
-
         let mgr = self.clone();
-        tauri::async_runtime::spawn(async move {
+        let reader = tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if mgr.generation.load(Ordering::SeqCst) != generation {
@@ -441,7 +619,18 @@ impl SignalManager {
             }
             mgr.bridge_exited(generation).await;
         });
+        *slot = Some(Bridge { child, stdin, reader });
         Ok(())
+    }
+
+    /// Lets the bridge stop before the app quits and reads what it still had
+    /// to say, so nothing it took from Signal is missing from the last save.
+    pub async fn stop_for_exit(&self) {
+        let Some(Bridge { mut child, stdin, reader }) = self.bridge.lock().await.take() else { return };
+        // The bridge stops at the end of its input.
+        drop(stdin);
+        let _ = child.wait().await;
+        let _ = reader.await;
     }
 
     async fn stop_bridge(&self) {
@@ -540,8 +729,10 @@ impl SignalManager {
     }
 
     pub fn search(&self, query: &str, chat: Option<&str>) -> Vec<StarredDto> {
-        let saved = self.history.search(query, chat, crate::store::SEARCH_LIMIT);
-        lock(&self.store).search(query, chat, crate::store::SEARCH_LIMIT, saved)
+        let limit = if chat.is_some() { crate::store::CHAT_SEARCH_LIMIT } else { crate::store::SEARCH_LIMIT };
+        let terms = lock(&self.store).search_terms(query);
+        let saved = self.history.search(&terms, chat, limit);
+        lock(&self.store).search(query, chat, limit, saved)
     }
 
     pub fn contacts(&self) -> Vec<ContactDto> {
@@ -550,6 +741,16 @@ impl SignalManager {
 
     pub fn person(&self, id: &str) -> crate::store::PersonDto {
         lock(&self.store).person(id)
+    }
+
+    /// A group's info from what is known here: Signal's bridge names its members.
+    pub fn group_info(&self, id: &str) -> crate::store::GroupInfoDto {
+        lock(&self.store).group_info(id)
+    }
+
+    /// Who got and read a message of ours, and when.
+    pub fn message_info(&self, chat_id: &str, message_id: &str) -> Option<crate::store::MessageInfoDto> {
+        lock(&self.store).message_info(chat_id, message_id)
     }
 
     // Signal has no favorites, lists or stars of its own, so these stay on
@@ -672,13 +873,16 @@ impl SignalManager {
     pub fn mark_read(self: &Arc<Self>, chat_id: &str) {
         // Opening a chat asks for this every time; one with nothing unread
         // changes nothing, and marking it dirty would redraw the chat list.
-        let read = {
+        let (read, quiet) = {
             let mut store = lock(&self.store);
             if !store.has_unread(chat_id) {
                 return;
             }
-            store.mark_read(chat_id)
+            let quiet = store.is_request(chat_id) || store.is_blocked(chat_id);
+            (store.mark_read(chat_id), quiet)
         };
+        // Reading starts the countdown of disappearing messages.
+        self.expiry.notify_one();
         self.mark_dirty();
         let messages: Vec<serde_json::Value> = read
             .iter()
@@ -687,13 +891,31 @@ impl SignalManager {
         if messages.is_empty() {
             return;
         }
+        self.send_read_receipts(messages, quiet);
+    }
+
+    fn send_read_receipts(self: &Arc<Self>, messages: Vec<serde_json::Value>, quiet: bool) {
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
-            let command = serde_json::json!({ "cmd": "read", "messages": messages, "ts": now_ms() });
+            let command = serde_json::json!({ "cmd": "read", "messages": messages, "ts": now_ms(), "quiet": quiet });
             if let Err(e) = mgr.request(command, SEND_TIMEOUT).await {
-                log::warn!("signal: read receipts not sent: {e}");
+                // The chat is already read here, so nothing would try again.
+                if lock(&mgr.status).state != AccountState::Connected {
+                    lock(&mgr.unsent_reads).push((messages, quiet));
+                    log::info!("signal: read receipts kept until Signal connects");
+                } else {
+                    log::warn!("signal: read receipts not sent: {e}");
+                }
             }
         });
+    }
+
+    /// Sends the read receipts kept while Signal was offline.
+    fn flush_read_receipts(self: &Arc<Self>) {
+        let unsent = std::mem::take(&mut *lock(&self.unsent_reads));
+        for (messages, quiet) in unsent {
+            self.send_read_receipts(messages, quiet);
+        }
     }
 
     /// Sends a command to the bridge and waits for it to report back.
@@ -759,6 +981,16 @@ impl SignalManager {
         }
         // The bridge writes it plain into memory, and it is sealed from there.
         let incoming = crate::vault::handoff_path("signal-media").map_err(|e| e.to_string())?;
+        if release_notes::is_note_image(&media) {
+            let bytes = tauri::async_runtime::spawn_blocking(move || release_notes::fetch_image(&media))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("The attachment was not downloaded: {e}"))?;
+            let saved = fs::write(&incoming, bytes).and_then(|()| crate::vault::get().import(&incoming, &path));
+            let _ = fs::remove_file(&incoming);
+            saved.map_err(|e| format!("The attachment could not be saved: {e}"))?;
+            return Ok(name);
+        }
         let command = serde_json::json!({
             "cmd": "media",
             "path": incoming,
@@ -785,6 +1017,9 @@ impl SignalManager {
     /// for its type.
     pub async fn open_media(&self, chat_id: &str, message_id: &str, index: usize) -> Result<(), String> {
         self.recall(chat_id, message_id);
+        if lock(&self.store).is_view_once(chat_id, message_id) {
+            return Err("A view-once photo or video only opens here.".into());
+        }
         use tauri_plugin_opener::OpenerExt;
         let name = self.fetch_media(chat_id, message_id, index).await?;
         let file_name = Path::new(&name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -795,6 +1030,97 @@ impl SignalManager {
             .opener()
             .open_path(path.to_string_lossy(), None::<&str>)
             .map_err(|e| format!("The attachment could not be opened: {e}"))
+    }
+
+    /// Downloads an attachment if needed and saves a copy in the Downloads
+    /// folder, returning where it went.
+    pub async fn save_media(&self, chat_id: &str, message_id: &str, index: usize, dir: Option<&str>) -> Result<String, String> {
+        if lock(&self.store).is_view_once(chat_id, message_id) {
+            return Err("A view-once photo or video can't be saved.".into());
+        }
+        let name = self.fetch_media(chat_id, message_id, index).await?;
+        crate::account::save_to_downloads(&self.app, &self.dir.join(MEDIA_DIR).join(&name), dir)
+    }
+
+    /// Adds the release notes Signal published since the last look to the
+    /// "Signal" chat, as Signal's own apps do. Read at most every few hours.
+    fn check_release_notes(self: &Arc<Self>) {
+        if lock(&self.status).state != AccountState::Connected
+            || now_ms() - self.notes_checked_ms.load(Ordering::Acquire) < release_notes::CHECK_EVERY_MS
+        {
+            return;
+        }
+        let phone = lock(&self.status).me.as_ref().and_then(|me| me.phone.clone());
+        let own_id = lock(&self.store).own_id().map(str::to_string);
+        let (Some(phone), Some(own_id)) = (phone, own_id) else { return };
+        if self.notes_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mgr = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let dir = mgr.dir.clone();
+            let fetched = tauri::async_runtime::spawn_blocking(move || {
+                let mut seen = release_notes::load_seen(&dir);
+                let notes = release_notes::fetch_new(&seen, &own_id, &phone, &release_notes::locales())?;
+                seen.extend(notes.iter().map(|n| n.id.clone()));
+                Ok::<_, String>((notes, seen))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            match fetched {
+                Ok((notes, seen)) => {
+                    mgr.notes_checked_ms.store(now_ms(), Ordering::Release);
+                    if !notes.is_empty() {
+                        mgr.add_release_notes(notes);
+                        release_notes::save_seen(&mgr.dir, &seen);
+                    }
+                }
+                Err(e) => log::warn!("signal: release notes not read: {e}"),
+            }
+            mgr.notes_running.store(false, Ordering::Release);
+        });
+    }
+
+    fn add_release_notes(&self, notes: Vec<release_notes::ReleaseNote>) {
+        let now = now_ms();
+        let mut store = lock(&self.store);
+        store.set_contact_name(release_notes::CHAT_ID, release_notes::CHAT_NAME);
+        let mut added = Vec::new();
+        for (i, note) in notes.into_iter().enumerate() {
+            let incoming = Incoming {
+                chat: release_notes::CHAT_ID.into(),
+                is_group: false,
+                // No sender: nobody to send read receipts to.
+                sender: None,
+                push_name: None,
+                lid_pn_pairs: Vec::new(),
+                message: StoredMessage {
+                    id: note.id,
+                    from_me: false,
+                    // In the order Signal lists them.
+                    ts_ms: now + i as i64,
+                    author_jid: None,
+                    content: note.content,
+                    status: None,
+                    reactions: Vec::new(),
+                    wire: None,
+                    read_by: Vec::new(),
+                    receipts: Vec::new(),
+                    starred: false,
+                    deleted: None,
+                    edited_ms: None,
+                    expires_in: None,
+                    expires_at_ms: None,
+                },
+            };
+            added.extend(store.ingest(incoming, true));
+        }
+        drop(store);
+        for dto in added {
+            let _ = self.app.emit("signal://message", dto);
+        }
+        self.mark_dirty();
     }
 
     /// Downloads our own profile picture and those of the listed chats that
@@ -845,6 +1171,15 @@ impl SignalManager {
         Ok(picture)
     }
 
+    /// A dropped connection ends the lookups quietly: "connected" starts them again.
+    fn avatars_stopped(&self, error: &str) {
+        if lock(&self.status).state == AccountState::Connected {
+            log::warn!("signal: profile picture lookups stopped: {error}");
+        } else {
+            log::debug!("signal: profile picture lookups paused while disconnected: {error}");
+        }
+    }
+
     async fn run_avatar_sync(&self, generation: u64) {
         let dir = self.dir.join(AVATAR_DIR);
         if let Err(e) = secure_dir(&dir) {
@@ -866,7 +1201,7 @@ impl SignalManager {
                     });
                     self.mark_dirty();
                 }
-                Err(e) => return log::warn!("signal: profile picture lookups stopped: {e}"),
+                Err(e) => return self.avatars_stopped(&e),
             }
         }
         loop {
@@ -878,9 +1213,14 @@ impl SignalManager {
                 if self.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
+                // Not an account: the UI draws Signal's logo.
+                if chat_id == release_notes::CHAT_ID {
+                    lock(&self.store).avatar_checked(&chat_id);
+                    continue;
+                }
                 match self.fetch_avatar(&dir, &chat_id, &chat_id, stored.as_deref()).await {
                     Ok(picture) => lock(&self.store).set_avatar(&chat_id, picture),
-                    Err(e) => return log::warn!("signal: profile picture lookups stopped: {e}"),
+                    Err(e) => return self.avatars_stopped(&e),
                 }
                 self.mark_dirty();
                 tokio::time::sleep(AVATAR_PACE).await;
@@ -890,6 +1230,7 @@ impl SignalManager {
 
     /// Reacts to a message, or takes the reaction back when it is already there.
     pub async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<MessageDto, String> {
+        writable(chat_id)?;
         self.recall(chat_id, message_id);
         let (target, me) = {
             let store = lock(&self.store);
@@ -913,10 +1254,127 @@ impl SignalManager {
             .await
             .map_err(|e| format!("The reaction was not sent: {e}"))?;
         let dto = lock(&self.store)
-            .set_reaction(chat_id, message_id, &me, (!remove).then_some(emoji))
+            .set_reaction(chat_id, message_id, &me, (!remove).then_some(emoji), Some(now_ms()))
             .ok_or("That message is gone.")?;
         self.mark_dirty();
         Ok(dto)
+    }
+
+    /// Tells the chat we are typing or stopped. Signal has no "recording"
+    /// state, so that counts as typing, as in Signal's apps.
+    pub async fn set_typing(&self, chat_id: &str, state: &str) -> Result<(), String> {
+        writable(chat_id)?;
+        {
+            let store = lock(&self.store);
+            if store.is_request(chat_id) || store.is_blocked(chat_id) {
+                return Ok(());
+            }
+        }
+        let command = serde_json::json!({
+            "cmd": "typing",
+            "chat": chat_id,
+            "active": state != "paused",
+            "ts": now_ms(),
+        });
+        self.request(command, SEND_TIMEOUT).await.map(|_| ()).map_err(|e| format!("Typing not sent: {e}"))
+    }
+
+    /// Sets a chat's disappearing-message timer, in seconds (0 turns it off),
+    /// and returns the line saying so.
+    pub async fn set_disappearing(&self, chat_id: &str, secs: u32) -> Result<MessageDto, String> {
+        writable(chat_id)?;
+        let ts = now_ms();
+        let command = serde_json::json!({ "cmd": "timer", "chat": chat_id, "secs": secs, "ts": ts });
+        self.request(command, SEND_TIMEOUT)
+            .await
+            .map_err(|e| format!("The timer was not changed: {e}"))?;
+        let is_group = chat_id.starts_with("g.");
+        let dto = lock(&self.store)
+            .ingest(timer_note(chat_id, is_group, None, ts.to_string(), ts, secs), false)
+            .ok_or("The timer was changed but could not be shown.")?;
+        self.mark_dirty();
+        Ok(dto)
+    }
+
+    /// Blocks or unblocks a person or a group, on the phone too.
+    pub async fn set_blocked(&self, id: &str, blocked: bool) -> Result<(), String> {
+        writable(id)?;
+        let command = serde_json::json!({ "cmd": "block", "target": id, "blocked": blocked, "ts": now_ms() });
+        self.request(command, SEND_TIMEOUT)
+            .await
+            .map_err(|e| format!("They were not {}: {e}", if blocked { "blocked" } else { "unblocked" }))?;
+        let mut store = lock(&self.store);
+        store.set_blocked(id, blocked);
+        if blocked {
+            store.set_request(id, false);
+        }
+        drop(store);
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// A view-once message was looked at here and closed: it goes, here and
+    /// on our other devices, as on Signal's apps.
+    pub async fn view_once_viewed(&self, chat_id: &str, message_id: &str) -> Result<MessageDto, String> {
+        self.recall(chat_id, message_id);
+        let (dto, files, source) = {
+            let mut store = lock(&self.store);
+            let source = store.quote_source(chat_id, message_id).ok_or("That message is gone.")?;
+            let (dto, files) = store.view_once_opened(chat_id, message_id).ok_or("It was already opened.")?;
+            (dto, files, source)
+        };
+        self.drop_view_once(chat_id, source.ts_ms, files).await;
+        if let Some(sender) = source.sender {
+            let command = serde_json::json!({ "cmd": "view_once_open", "sender": sender, "targetTs": source.ts_ms, "ts": now_ms() });
+            if let Err(e) = self.request(command, SEND_TIMEOUT).await {
+                log::warn!("signal: a view-once message opened here stays unopened on the phone: {e}");
+            }
+        }
+        Ok(dto)
+    }
+
+    /// What is left of an opened view-once message: its files here, and
+    /// presage's copy, so a replay doesn't bring it back.
+    async fn drop_view_once(&self, chat_id: &str, ts: i64, files: Vec<MediaRef>) {
+        for media in files {
+            let _ = fs::remove_file(self.dir.join(MEDIA_DIR).join(media_file_name(&media)));
+        }
+        self.mark_dirty();
+        let command = serde_json::json!({ "cmd": "forget", "chat": chat_id, "timestamps": [ts] });
+        if let Err(e) = self.request(command, SEND_TIMEOUT).await {
+            log::info!("signal: an opened view-once message left in the session store: {e}");
+        }
+    }
+
+    /// Answers a message request: `accept` lets them see we read their
+    /// messages and gives them our name and picture, `delete` removes the
+    /// chat, `block` blocks them. Our other devices are told each.
+    pub async fn respond_request(&self, chat_id: &str, action: &str) -> Result<(), String> {
+        if action == "block" {
+            self.set_blocked(chat_id, true).await?;
+        }
+        let command = serde_json::json!({ "cmd": "respond", "chat": chat_id, "action": action, "ts": now_ms() });
+        let sent = self.request(command, SEND_TIMEOUT).await;
+        match action {
+            "accept" => {
+                sent.map_err(|e| format!("The request was not accepted: {e}"))?;
+                lock(&self.store).set_request(chat_id, false);
+                self.mark_dirty();
+            }
+            // Gone here either way; the phone just isn't told.
+            "delete" => {
+                if let Err(e) = sent {
+                    log::warn!("signal: message request deletion not synced: {e}");
+                }
+                self.delete_chat(chat_id);
+            }
+            _ => {
+                if let Err(e) = sent {
+                    log::warn!("signal: message request answer not synced: {e}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Deletes a message here, or for everyone when `for_everyone` and it is
@@ -997,17 +1455,24 @@ impl SignalManager {
             Some(sender) if !source.from_me => sender,
             _ => store.own_id().ok_or("Signal is not connected.")?.to_string(),
         };
-        let quote = serde_json::json!({ "ts": source.ts_ms, "author": author, "text": source.text });
+        // A quoted photo goes as what it is, so Signal shows it as one; its
+        // text is then only the caption.
+        let (text, files) = if source.files.is_empty() {
+            (&source.text, Vec::new())
+        } else {
+            (&source.body, source.files.iter().map(|(mime, name)| serde_json::json!({ "mime": mime, "fileName": name })).collect())
+        };
+        let quote = serde_json::json!({ "ts": source.ts_ms, "author": author, "text": text, "attachments": files });
         Ok(Some((quote, ReplyRef { author_jid: Some(author), id: Some(id.to_string()), text: source.text })))
     }
 
     /// Files a message we just sent, keyed by its timestamp, and returns it
     /// as the UI shows it.
     fn store_sent(&self, chat_id: &str, ts: i64, content: Content) -> Result<MessageDto, String> {
-        let is_group = lock(&self.store)
-            .list_chats()
-            .iter()
-            .any(|c| c.id == chat_id && c.is_group);
+        let (is_group, expire) = {
+            let store = lock(&self.store);
+            (store.list_chats().iter().any(|c| c.id == chat_id && c.is_group), store.expire_secs(chat_id))
+        };
         let incoming = Incoming {
             chat: chat_id.to_string(),
             is_group,
@@ -1024,14 +1489,26 @@ impl SignalManager {
                 reactions: Vec::new(),
                 wire: None,
                 read_by: Vec::new(),
+                receipts: Vec::new(),
                 starred: false,
                 deleted: None,
                 edited_ms: None,
+                expires_in: (expire > 0).then_some(expire),
+                expires_at_ms: None,
             },
         };
-        let dto = lock(&self.store)
+        let mut store = lock(&self.store);
+        let mut dto = store
             .ingest(incoming, false)
             .ok_or("The message was sent but could not be shown.")?;
+        let id = ts.to_string();
+        for (delivery, reader) in lock(&self.early_receipts).remove(&id).unwrap_or_default() {
+            if let Some(updated) = store.apply_receipt(chat_id, std::slice::from_ref(&id), delivery, reader.as_deref()).pop() {
+                dto = updated;
+            }
+        }
+        drop(store);
+        self.expiry.notify_one();
         self.mark_dirty();
         Ok(dto)
     }
@@ -1044,6 +1521,7 @@ impl SignalManager {
         link: Option<OutgoingLink>,
         styled: Option<Styled>,
     ) -> Result<MessageDto, String> {
+        writable(chat_id)?;
         let text = text.trim();
         if text.is_empty() {
             return Err("The message is empty.".into());
@@ -1085,6 +1563,7 @@ impl SignalManager {
             "quote": quote,
             "preview": preview,
             "ranges": ranges,
+            "expire": lock(&self.store).expire_secs(chat_id),
         });
         let sent = self.request(command, UPLOAD_TIMEOUT).await;
         if let Some(path) = picture {
@@ -1107,6 +1586,7 @@ impl SignalManager {
     /// downloaded copy of the attachment we show.
     pub async fn send_file(&self, file: OutgoingFile, bytes: Vec<u8>) -> Result<MessageDto, String> {
         let chat_id = file.chat_id.as_str();
+        writable(chat_id)?;
         let (quote, reply) = self.quote(chat_id, file.reply_to.as_deref())?.unzip();
         let mime = match file.base_mime() {
             mime if mime.is_empty() => "application/octet-stream".to_string(),
@@ -1139,6 +1619,7 @@ impl SignalManager {
             "caption": file.caption(),
             "quote": quote,
             "ts": ts,
+            "expire": lock(&self.store).expire_secs(chat_id),
         });
         let answer = self.request(command, UPLOAD_TIMEOUT).await;
         let media = match answer {
@@ -1189,7 +1670,9 @@ impl SignalManager {
                         s.state = AccountState::Connected;
                         s.error = None;
                     });
+                    self.flush_read_receipts();
                     self.sync_avatars();
+                    self.check_release_notes();
                 }
                 _ => self.fail(error.unwrap_or_else(|| "Signal reported a problem.".into())),
             },
@@ -1223,17 +1706,81 @@ impl SignalManager {
                 let mut store = lock(&self.store);
                 if saved {
                     store.set_contact_name(&id, &name);
+                    // Someone in the phone's contacts is no stranger.
+                    store.set_request(&id, false);
                 } else {
                     store.set_push_name(&id, &name);
                 }
                 drop(store);
                 self.mark_dirty();
             }
-            BridgeEvent::Group { id, name } => {
-                lock(&self.store).set_group_name(&id, &name);
+            BridgeEvent::Group { id, name, members, details } => {
+                let mut store = lock(&self.store);
+                store.set_group_name(&id, &name);
+                let admins = details.as_ref().map(|d| d.admins.as_slice()).unwrap_or_default();
+                if !members.is_empty() {
+                    let members: Vec<_> = members
+                        .into_iter()
+                        .map(|member| crate::store::GroupMember {
+                            admin: admins.contains(&member),
+                            id: member,
+                            pn: None,
+                            lid: None,
+                            super_admin: false,
+                        })
+                        .collect();
+                    store.set_group_participants(&id, &members);
+                }
+                if let Some(details) = details {
+                    store.set_group_facts(
+                        &id,
+                        crate::store::GroupFacts { description: details.description, created_ms: None, creator: None, locked: details.locked },
+                    );
+                    store.set_group_waiting(&id, details.invited, details.requesting, details.add_locked);
+                    // The group's own timer is the one that holds.
+                    store.set_timer(&id, true, details.timer, now_ms());
+                }
+                drop(store);
+                let _ = self.app.emit("signal://group", &id);
                 self.mark_dirty();
             }
-            BridgeEvent::Message { chat, is_group, sender, from_me, ts, kind, text, media_label, quote, attachments, history, delivery } => {
+            BridgeEvent::GroupChange { chat, editor, ts, changes, history } => {
+                let from_me = editor.as_deref().is_some_and(|e| lock(&self.store).own_id() == Some(e));
+                let short = editor.as_deref().map_or("", |e| e.get(..8).unwrap_or(e)).to_string();
+                for (index, note) in changes.into_iter().enumerate() {
+                    if note.kind == "avatar" {
+                        lock(&self.store).avatar_stale(&chat);
+                    }
+                    let mut incoming = timer_note(&chat, true, if from_me { None } else { editor.clone() }, format!("{ts}-{short}-g{index}"), ts, 0);
+                    incoming.message.content = Content::group_note(note);
+                    let dto = lock(&self.store).ingest(incoming, false);
+                    if let Some(dto) = dto
+                        && !history
+                    {
+                        let _ = self.app.emit("signal://message", dto);
+                    }
+                }
+                self.mark_dirty();
+            }
+            BridgeEvent::Message { chat, is_group, sender, from_me, ts, kind, text, media_label, quote, attachments, history, delivery, expires_in, expire_start, view_once } => {
+                // A view-once photo or video is never shown as one: it opens
+                // once from its own bubble. Ours, sent from the phone, can't be opened.
+                let (kind, media_label, attachments, view_once) = if view_once {
+                    let what = match attachments.first().map(MediaRef::kind) {
+                        Some("video") => "View-once video",
+                        Some("image" | "gif") => "View-once photo",
+                        _ => "View-once media",
+                    };
+                    let state = match () {
+                        _ if from_me => ViewOnce::Sent,
+                        _ if attachments.is_empty() => ViewOnce::Viewed,
+                        _ => ViewOnce::Unopened,
+                    };
+                    let attachments = if state == ViewOnce::Unopened { attachments } else { Vec::new() };
+                    (MsgKind::Media, Some(what.to_string()), attachments, Some(state))
+                } else {
+                    (kind, media_label, attachments, None)
+                };
                 let reply_to = quote.map(|q| ReplyRef {
                     id: q.author.as_deref().zip(q.ts).map(|(author, ts)| self.message_id(author, ts)),
                     author_jid: q.author,
@@ -1254,6 +1801,13 @@ impl SignalManager {
                     place: None,
                     contacts: Vec::new(),
                     poll: None,
+                    mentions_all: false,
+                    timer: None,
+                    sticker_pack: None,
+                    hd: false,
+                    text_links: Vec::new(),
+                    view_once,
+                    group_note: None,
                 };
                 let id = if from_me { ts.to_string() } else { self.message_id(&sender, ts) };
                 let incoming = Incoming {
@@ -1272,16 +1826,42 @@ impl SignalManager {
                         reactions: Vec::new(),
                         wire: None,
                         read_by: Vec::new(),
+                        receipts: Vec::new(),
                         starred: false,
                         deleted: None,
                         edited_ms: None,
+                        expires_in,
+                        expires_at_ms: expire_start.zip(expires_in).map(|(start, secs)| start + secs as i64 * 1000),
                     },
                 };
                 // History arrives in bulk and was already seen on the phone.
                 let mut store = lock(&self.store);
+                // Signal drops what blocked people and groups send.
+                if !from_me
+                    && let Some(sender) = incoming.sender.as_deref()
+                    && (store.is_blocked(sender) || store.is_blocked(&incoming.chat))
+                {
+                    return;
+                }
+                // Someone we don't know writing first is a message request, as
+                // in Signal. Only for chats that start now: older ones were
+                // answered, or not, on the phone, which doesn't say.
+                let request = !from_me
+                    && !history
+                    && !is_group
+                    && incoming.chat != release_notes::CHAT_ID
+                    && !store.has_chat(&incoming.chat)
+                    && incoming.sender.as_deref().is_some_and(|s| !store.is_saved_contact(s));
+                let chat = incoming.chat.clone();
+                if incoming.message.expires_in.is_some() {
+                    self.expiry.notify_one();
+                }
                 if let Some(dto) = store.ingest(incoming, !history)
                     && !history
                 {
+                    if request {
+                        store.set_request(&chat, true);
+                    }
                     // As on the phone, a new message brings an archived chat
                     // back, unless it is muted.
                     store.unarchive_unless_muted(&dto.chat_id);
@@ -1317,11 +1897,15 @@ impl SignalManager {
                 }
             }
             BridgeEvent::Reaction { chat, sender, target_author, target_ts, emoji, remove, history } => {
+                if lock(&self.store).is_blocked(&sender) {
+                    return;
+                }
                 let id = self.message_id(&target_author, target_ts);
                 self.recall(&chat, &id);
                 let (changed, notice) = {
                     let mut store = lock(&self.store);
-                    let changed = store.set_reaction(&chat, &id, &sender, (!remove).then_some(&emoji));
+                    // The bridge doesn't say when a live reaction was made; it is now, near enough.
+                    let changed = store.set_reaction(&chat, &id, &sender, (!remove).then_some(&emoji), (!history).then(now_ms));
                     let notice = (changed.is_some() && !remove && !history)
                         .then(|| store.reaction_notice(&chat, &id, &sender, &emoji))
                         .flatten();
@@ -1344,14 +1928,27 @@ impl SignalManager {
                     s.notice = error;
                 }
             }),
-            BridgeEvent::Receipt { ids, delivery } => {
-                let changed = lock(&self.store).apply_receipt_anywhere(&ids, delivery);
-                if !changed.is_empty() {
-                    for dto in changed {
-                        let _ = self.app.emit("signal://message", dto);
+            BridgeEvent::Receipt { ids, delivery, sender } => {
+                let changed = {
+                    let store = lock(&self.store);
+                    let unknown: Vec<&String> = ids.iter().filter(|id| store.chat_of(id).is_none()).collect();
+                    if !unknown.is_empty() {
+                        let mut early = lock(&self.early_receipts);
+                        if early.len() > 500 {
+                            early.clear();
+                        }
+                        for id in unknown {
+                            early.entry(id.clone()).or_default().push((delivery, sender.clone()));
+                        }
                     }
-                    self.mark_dirty();
+                    drop(store);
+                    lock(&self.store).apply_receipt_anywhere(&ids, delivery, sender.as_deref())
+                };
+                for dto in changed {
+                    let _ = self.app.emit("signal://message", dto);
                 }
+                // Who got or read it is kept even when no tick changed.
+                self.mark_dirty();
             }
             BridgeEvent::Read { messages } => {
                 let ids: Vec<String> = messages.iter().map(|m| self.message_id(&m.sender, m.ts)).collect();
@@ -1362,12 +1959,93 @@ impl SignalManager {
                     }
                 }
                 drop(store);
+                self.expiry.notify_one();
                 self.mark_dirty();
             }
+            BridgeEvent::Typing { chat, is_group, sender, active } => {
+                let store = lock(&self.store);
+                if store.is_blocked(&sender) || store.is_blocked(&chat) {
+                    return;
+                }
+                let chat_id = store.canonical(&chat);
+                let typing = crate::wa::TypingDto {
+                    who: is_group.then(|| store.display_name(&sender)),
+                    chat_id,
+                    recording: false,
+                    active,
+                };
+                drop(store);
+                let _ = self.app.emit("signal://typing", typing);
+            }
+            BridgeEvent::Timer { chat, is_group, sender, from_me, ts, secs, note, history } => {
+                if !from_me && lock(&self.store).is_blocked(&sender) {
+                    return;
+                }
+                if !note {
+                    if lock(&self.store).set_timer(&chat, is_group, secs, ts) {
+                        self.mark_dirty();
+                    }
+                    return;
+                }
+                let id = if from_me { ts.to_string() } else { self.message_id(&sender, ts) };
+                let dto = lock(&self.store).ingest(timer_note(&chat, is_group, (!from_me).then_some(sender), id, ts, secs), false);
+                if let Some(dto) = dto
+                    && !history
+                {
+                    let _ = self.app.emit("signal://message", dto);
+                }
+                self.mark_dirty();
+            }
+            BridgeEvent::ViewOnceOpened { sender, ts } => {
+                let id = self.message_id(&sender, ts);
+                // A 1:1 chat is the sender's; a group's is wherever it is kept.
+                self.recall(&sender, &id);
+                let chats = lock(&self.store).chats_with(&id);
+                for chat in chats {
+                    let opened = lock(&self.store).view_once_opened(&chat, &id);
+                    if let Some((dto, files)) = opened {
+                        let _ = self.app.emit("signal://message", dto);
+                        let mgr = self.clone();
+                        tauri::async_runtime::spawn(async move { mgr.drop_view_once(&chat, ts, files).await });
+                    }
+                }
+            }
+            BridgeEvent::Blocked { ids, groups } => {
+                if lock(&self.store).set_blocklist(ids.into_iter().chain(groups)) {
+                    self.mark_dirty();
+                }
+            }
+            BridgeEvent::Responded { chat, action } => match action.as_str() {
+                "accept" => {
+                    if lock(&self.store).set_request(&chat, false) {
+                        self.mark_dirty();
+                    }
+                }
+                "block" => {
+                    let mut store = lock(&self.store);
+                    store.set_blocked(&chat, true);
+                    store.set_request(&chat, false);
+                    drop(store);
+                    self.mark_dirty();
+                }
+                "block_and_delete" => {
+                    lock(&self.store).set_blocked(&chat, true);
+                    self.delete_chat(&chat);
+                }
+                "delete" | "spam" => self.delete_chat(&chat),
+                _ => {}
+            },
             BridgeEvent::ProfileKey { id } => {
-                if lock(&self.store).retry_missing_avatar(&id) {
+                // Keys also arrive while the bridge replays history, before it
+                // is connected: the sync that "connected" starts picks those up.
+                let connected = lock(&self.status).state == AccountState::Connected;
+                if lock(&self.store).retry_missing_avatar(&id) && connected {
                     self.sync_avatars();
                 }
+            }
+            BridgeEvent::Alias { pni, aci } => {
+                lock(&self.store).learn_alias(&pni, &aci);
+                self.mark_dirty();
             }
             BridgeEvent::Avatar { id, picture, error } => {
                 if let Some(waiter) = lock(&self.pending).remove(&id) {
@@ -1377,6 +2055,12 @@ impl SignalManager {
             BridgeEvent::Uploaded { id, media, error } => {
                 if let Some(waiter) = lock(&self.pending).remove(&id) {
                     let _ = waiter.send(error.map_or(Ok(media.map(|m| m.to_string())), Err));
+                }
+            }
+            BridgeEvent::Pack { id, pack_id, pack_key, error } => {
+                if let Some(waiter) = lock(&self.pending).remove(&id) {
+                    let made = serde_json::json!({ "packId": pack_id, "packKey": pack_key }).to_string();
+                    let _ = waiter.send(error.map_or(Ok(Some(made)), Err));
                 }
             }
             BridgeEvent::Done { id, error } => {
@@ -1407,7 +2091,11 @@ mod tests {
             r#"{"event":"receipt","ids":["1790000000000"],"delivery":"read"}"#,
             r#"{"event":"read","messages":[{"sender":"9d0652a3-dcc3-4d11-975f-74d61598733f","ts":1790000000000}]}"#,
             r#"{"event":"done","id":3,"error":null}"#,
+            r#"{"event":"pack","id":4,"packId":"ab","packKey":"cd","error":null}"#,
             r#"{"event":"profile_key","id":"9d0652a3-dcc3-4d11-975f-74d61598733f"}"#,
+            r#"{"event":"typing","chat":"g.00ff","isGroup":true,"sender":"9d0652a3-dcc3-4d11-975f-74d61598733f","active":true}"#,
+            r#"{"event":"blocked","ids":["9d0652a3-dcc3-4d11-975f-74d61598733f"],"groups":["g.00ff"]}"#,
+            r#"{"event":"responded","chat":"9d0652a3-dcc3-4d11-975f-74d61598733f","action":"accept"}"#,
             r#"{"event":"avatar","id":4,"picture":"profiles/AbC_-d","error":null}"#,
             r#"{"event":"avatar","id":5,"picture":null,"error":"Signal answered 429"}"#,
             r#"{"event":"reaction","chat":"x","sender":"y","targetAuthor":"x","targetTs":1,"emoji":"👍","remove":false,"history":true}"#,

@@ -9,7 +9,7 @@ to report a problem, suggest something, or send code.
 what you did, what you expected, what happened, the Omega Zap version and your distribution.
 
 **Never share message contents, phone numbers, QR codes, or anything from
-`~/.local/share/rocks.omegazap.desktop/`.** Describe the problem instead, or redact screenshots.
+`~/.local/share/app.wisething.omegazap/`.** Describe the problem instead, or redact screenshots.
 
 Security problems go privately, as [SECURITY.md](SECURITY.md) explains.
 
@@ -32,6 +32,17 @@ KLIPY_API_KEY=your-key
 
 A debug build reads it when you open the GIFs tab, so no rebuild is needed; a release build takes it
 in at compile time. Without one, everything else works and the search boxes say search is off.
+
+Telegram needs the app's API id and hash from [my.telegram.org](https://my.telegram.org) (API
+development tools), in the same `.env`:
+
+```sh
+TELEGRAM_API_ID=12345
+TELEGRAM_API_HASH=your-hash
+```
+
+As with KLIPY, a debug build reads them when Telegram connects and a release build takes them in at
+compile time. Without them, Telegram's link screen says the key is missing.
 
 A debug build is called "Omega Zap (Dev)" and has its own icon. It uses the same data folder as an
 installed copy, so quit one before starting the other.

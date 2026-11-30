@@ -1,4 +1,6 @@
 export type {
+  MessageInfo,
+  Recipient,
   PinNote,
   Place,
   Poll,
@@ -30,10 +32,21 @@ export type {
   ReplyQuote,
   StarredMessage,
   TypingState,
+  RequestAnswer,
   LibrarySticker,
   StickerPack,
   StickerLibrary,
   StickerShelf,
+  SharedStickerPack,
+  StickerNetwork,
+  LibraryInfo,
+  MadeSticker,
+  MadeGif,
+  PictureProbe,
+  NetworkPack,
+  Microphone,
+  VoiceLevel,
+  VoiceRecorder,
   StickerTarget,
   StorePack,
   GifPick,
@@ -43,4 +56,4 @@ export type {
   OutgoingMedia,
 } from "./types";
 export { MockBackend } from "./mock";
-export { TauriBackend } from "./tauri";
+export { TauriBackend, libraryShelf } from "./tauri";

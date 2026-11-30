@@ -4,8 +4,16 @@ import { listen } from "@tauri-apps/api/event";
 import { isTauri } from "../lib/platform";
 import type { AccountId } from "./accounts";
 
-/** Prefix of the Tauri commands and events that serve each account. */
-export const COMMAND_PREFIX: Record<AccountId, string> = { whatsapp: "wa", signal: "signal" };
+/** Prefix of the Tauri commands that serve each account. Both WhatsApp accounts share theirs. */
+export const COMMAND_PREFIX: Record<AccountId, string> = { whatsapp: "wa", business: "wa", signal: "signal", telegram: "tg" };
+
+/** Prefix of the events each account sends. */
+export const EVENT_PREFIX: Record<AccountId, string> = { whatsapp: "wa", business: "wab", signal: "signal", telegram: "tg" };
+
+/** Headers that tell a shared WhatsApp command which account it is for. */
+export function accountHeaders(id: AccountId): Record<string, string> {
+  return id === "business" ? { "x-wa-account": "business" } : {};
+}
 
 export type AccountState =
   | "unsupported"
@@ -13,6 +21,7 @@ export type AccountState =
   | "starting"
   | "qr"
   | "qr_expired"
+  | "password"
   | "connecting"
   | "connected"
   | "logged_out"
@@ -36,6 +45,8 @@ export interface AccountStatus {
   linked: boolean;
   qrSvg: string | null;
   qrTimeoutSecs: number | null;
+  /** The hint for the account's two-step password, while it is asked for (Telegram). */
+  passwordHint: string | null;
   syncProgress: number | null;
   /** Older history being fetched from the phone, chat by chat. */
   backfill: Backfill | null;
@@ -52,6 +63,7 @@ const UNSUPPORTED: AccountStatus = {
   linked: false,
   qrSvg: null,
   qrTimeoutSecs: null,
+  passwordHint: null,
   syncProgress: null,
   backfill: null,
   error: null,
@@ -66,10 +78,13 @@ export interface Account {
   cancelLinking(): Promise<void>;
   reconnect(): Promise<void>;
   logout(): Promise<void>;
+  /** Answers the two-step password Telegram asks for after the QR code. */
+  submitPassword(password: string): Promise<void>;
 }
 
 export function useAccount(id: AccountId): Account {
   const prefix = COMMAND_PREFIX[id];
+  const events = EVENT_PREFIX[id];
   const [status, setStatus] = useState<AccountStatus>(
     isTauri ? { ...UNSUPPORTED, state: "idle" } : UNSUPPORTED,
   );
@@ -78,19 +93,19 @@ export function useAccount(id: AccountId): Account {
     if (!isTauri) return;
     // Keep the newest status: the initial fetch can resolve after an event.
     const accept = (next: AccountStatus) => setStatus((cur) => (next.seq >= cur.seq ? next : cur));
-    const unlisten = listen<AccountStatus>(`${prefix}://status`, (e) => accept(e.payload));
-    invoke<AccountStatus>(`${prefix}_status`).then(accept).catch(console.error);
+    const unlisten = listen<AccountStatus>(`${events}://status`, (e) => accept(e.payload));
+    invoke<AccountStatus>(`${prefix}_status`, {}, { headers: accountHeaders(id) }).then(accept).catch(console.error);
     return () => {
       void unlisten.then((f) => f());
     };
-  }, [prefix]);
+  }, [id, prefix, events]);
 
   const call = useCallback(
     async (command: string) => {
       if (!isTauri) return;
-      await invoke(`${prefix}_${command}`);
+      await invoke(`${prefix}_${command}`, {}, { headers: accountHeaders(id) });
     },
-    [prefix],
+    [id, prefix],
   );
 
   return useMemo(
@@ -101,7 +116,11 @@ export function useAccount(id: AccountId): Account {
       cancelLinking: () => call("cancel_linking"),
       reconnect: () => call("reconnect"),
       logout: () => call("logout"),
+      submitPassword: async (password: string) => {
+        if (!isTauri) return;
+        await invoke(`${prefix}_submit_password`, { password }, { headers: accountHeaders(id) });
+      },
     }),
-    [id, status, call],
+    [id, prefix, status, call],
   );
 }

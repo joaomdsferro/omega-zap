@@ -1,7 +1,7 @@
 import { matches } from "../lib/search";
 import { hueFor, initialsFor } from "../lib/avatar";
 import { DEMO_CHATS, DEMO_MESSAGES } from "../data/demo-chats";
-import type { BackendEvent, Chat, ChatBackend, Contact, CustomList, GroupInfo, MemberChange, Message, OutgoingLink, PinNote, Pins, StarredMessage } from "./types";
+import type { BackendEvent, Chat, ChatBackend, Contact, CustomList, GroupInfo, MemberChange, Mention, Message, MessageInfo, OutgoingLink, PinNote, Pins, StarredMessage } from "./types";
 
 /** A demo pin or unpin; pins that were undone are marked so. */
 type MockPin = PinNote & { unpinned?: boolean };
@@ -78,6 +78,33 @@ export class MockBackend implements ChatBackend {
   /** Demo groups as changed from here, by id. */
   private groups = new Map<string, GroupInfo>();
 
+  /** Demo message info: in a group its other members, the first ones having read it. */
+  async messageInfo(chatId: string, messageId: string): Promise<MessageInfo | null> {
+    const message = this.messages.get(chatId)?.find((m) => m.id === messageId);
+    if (!message?.fromMe) return null;
+    const chat = this.chats.find((c) => c.id === chatId);
+    const sentAt = Date.parse(message.sentAt);
+    const people = chat?.isGroup
+      ? (await this.groupInfo(chatId)).participants.filter((p) => !p.isMe).map((p) => p.name)
+      : [chat?.name ?? "Someone"];
+    return {
+      sentAt,
+      isGroup: Boolean(chat?.isGroup),
+      status: message.status,
+      recipients: people.map((name, i) => {
+        const got = message.status !== "sent" && i < Math.ceil(people.length * 0.7);
+        const read = message.status === "read" || (got && i < Math.ceil(people.length * 0.4));
+        return {
+          id: name,
+          name,
+          avatarHue: hueFor(name),
+          deliveredAt: got || read ? sentAt + 60_000 * (i + 1) : undefined,
+          readAt: read ? sentAt + 60_000 * (i + 4) : undefined,
+        };
+      }),
+    };
+  }
+
   /** Demo group info: whoever wrote in the group are its members. */
   async groupInfo(id: string): Promise<GroupInfo> {
     const changed = this.groups.get(id);
@@ -109,6 +136,36 @@ export class MockBackend implements ChatBackend {
       isAdmin: true,
       left: chat?.left,
     };
+  }
+
+  async createGroup(name: string, members: string[]): Promise<{ id: string; notAdded: string[] }> {
+    const id = `demo-group-${++this.seq}@g.us`;
+    const subject = name.trim();
+    this.chats.unshift({
+      id,
+      account: "whatsapp",
+      name: subject,
+      initials: initialsFor(subject),
+      avatarHue: hueFor(id),
+      lastMessage: "",
+      lastAt: new Date().toISOString(),
+      unread: 0,
+      isGroup: true,
+    });
+    const contacts = await this.listContacts();
+    const nameOf = (m: string) => contacts.find((c) => c.id === m)?.name ?? m;
+    this.groups.set(id, {
+      ...(await this.groupInfo(id)),
+      name: subject,
+      description: undefined,
+      participants: [
+        { id: "me", name: "You", avatarHue: hueFor("me"), initials: "Y", isMe: true, admin: true },
+        ...members.map((m) => ({ id: m, name: nameOf(m), avatarHue: hueFor(m), initials: initialsFor(nameOf(m)), isMe: false, admin: false })),
+      ],
+      members: members.length + 1,
+    });
+    this.emit({ type: "chats-changed" });
+    return { id, notAdded: [] };
   }
 
   async leaveGroup(id: string): Promise<void> {
@@ -176,7 +233,7 @@ export class MockBackend implements ChatBackend {
     }
   }
 
-  async sendText(chatId: string, text: string, replyTo?: string, link?: OutgoingLink, forwarded?: number): Promise<Message> {
+  async sendText(chatId: string, text: string, replyTo?: string, link?: OutgoingLink, forwarded?: number, mentions?: Mention[]): Promise<Message> {
     const trimmed = text.trim();
     if (!trimmed) {
       throw new Error("Empty message");
@@ -190,6 +247,7 @@ export class MockBackend implements ChatBackend {
       sentAt: new Date().toISOString(),
       fromMe: true,
       text: trimmed,
+      mentions: mentions?.filter((m) => trimmed.includes(m.text)),
       status: "sent",
       forwarded,
       linkPreview: link

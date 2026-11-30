@@ -13,5 +13,38 @@ fn main() {
         unsafe { std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent") };
     }
 
+    // WebKitGTK 2.54 picks GStreamer's VA-API decoders when present, and on
+    // AMD (radeonsi) H.264 then fails with a decode error after a few frames:
+    // the video freezes on its first frame. Chat videos are small enough for
+    // software decoding, so rank the hardware decoders out unless the user
+    // set their own ranks.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
+        let ranks = ["vah264dec", "vah265dec", "vavp8dec", "vavp9dec", "vaav1dec", "vampeg2dec"]
+            .iter()
+            .chain(&["vaapih264dec", "vaapih265dec", "vaapivp8dec", "vaapivp9dec", "vaapiav1dec", "vaapimpeg2dec"])
+            .map(|decoder| format!("{decoder}:NONE"))
+            .collect::<Vec<_>>()
+            .join(",");
+        unsafe { std::env::set_var("GST_PLUGIN_FEATURE_RANK", ranks) };
+    }
+
+    // With WebKitGTK's dmabuf video sink a frame lives in a GPU buffer the
+    // page cannot read (a canvas copy of it comes out black), and a seek
+    // shows black until the next frame. Without it, playback measured the
+    // same (30 fps, same seek times) and the frame stays up while seeking.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_GST_DMABUF_SINK_DISABLED").is_none() {
+        unsafe { std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1") };
+    }
+
+    // WebKitGTK's DMA-BUF renderer makes the media viewer's thumbnail strip
+    // flicker while a video plays. Turning it off stops that. Setting the
+    // variable yourself (even to 0) keeps your choice.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
+
     omega_zap_lib::run()
 }

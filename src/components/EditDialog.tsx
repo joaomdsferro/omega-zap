@@ -8,7 +8,9 @@ import { MessageInput, type MessageInputHandle } from "./MessageInput";
 /** How long after sending each network lets a message be edited. */
 export const EDIT_WINDOW_MS: Record<AccountId, number> = {
   whatsapp: 15 * 60 * 1000,
+  business: 15 * 60 * 1000,
   signal: 24 * 60 * 60 * 1000,
+  telegram: 48 * 60 * 60 * 1000,
 };
 
 /** Whether one of our messages can still be edited: a text, inside its network's window. */
@@ -26,10 +28,12 @@ interface EditDialogProps {
   message: Message;
   onSave: (text: string) => Promise<void>;
   onClose: () => void;
+  /** Reads ||spoilers|| (Signal). */
+  spoilers?: boolean;
 }
 
 /** Changes what one of our messages says, as WhatsApp Web does: the message above, the new text below. */
-export function EditDialog({ message, onSave, onClose }: EditDialogProps) {
+export function EditDialog({ message, onSave, onClose, spoilers }: EditDialogProps) {
   const original = message.text ?? "";
   const [text, setText] = useState(original);
   const [busy, setBusy] = useState(false);
@@ -72,7 +76,7 @@ export function EditDialog({ message, onSave, onClose }: EditDialogProps) {
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/40 p-4"
+      className="animate-fade-in fixed inset-0 z-40 flex items-center justify-center bg-black/40 p-4"
       onPointerDown={(event) => event.target === event.currentTarget && onClose()}
     >
       <div
@@ -99,12 +103,12 @@ export function EditDialog({ message, onSave, onClose }: EditDialogProps) {
             className="max-w-[85%] rounded-lg rounded-tr-none bg-(--bubble-out) px-2.5 py-1.5 text-[14.2px] leading-4.75 break-words whitespace-pre-wrap text-(--text-primary)"
             style={{ boxShadow: "var(--bubble-shadow)" }}
           >
-            <Formatted text={original} />
+            <Formatted text={original} spoilers={spoilers} />
           </p>
         </div>
         <div className="flex items-end gap-2 bg-(--panel-header-bg) px-3 py-2.5">
           <div className="min-w-0 flex-1 rounded-lg bg-(--composer-input-bg)">
-            <MessageInput ref={input} onChange={(value) => setText(value)} onKeyDown={onKeyDown} placeholder="Type a message" label="New text" disabled={busy} />
+            <MessageInput ref={input} spoilers={spoilers} onChange={(value) => setText(value)} onKeyDown={onKeyDown} placeholder="Type a message" label="New text" disabled={busy} />
           </div>
           <button
             type="button"
