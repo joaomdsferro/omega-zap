@@ -87,6 +87,19 @@ function upsert(messages: Message[], message: Message): Message[] {
 }
 
 /**
+ * Leaves out what belongs to another chat in the lists: a late answer for the
+ * chat just left must never show in, or be cached for, the one now open.
+ * Ids no list knows are kept, as WhatsApp can name one person two ways.
+ */
+function ofChat(messages: Message[], chatId: string, known: Set<string>): Message[] {
+  const foreign = (m: Message) => m.chatId !== chatId && known.has(m.chatId);
+  if (!messages.some(foreign)) return messages;
+  const kept = messages.filter((m) => !foreign(m));
+  console.warn(`messages of another chat left out of ${chatId}: ${messages.length - kept.length}`, new Error().stack);
+  return kept;
+}
+
+/**
  * The chat's messages with ours still in the outbox placed by when they
  * were written. One the network already echoed back (same text, written
  * since) is left out, so it never shows twice while its send returns.
@@ -532,6 +545,11 @@ function Shell() {
   const selectedId = selected?.id ?? null;
 
   // Keeps the cache up to date with what arrives in the open chat.
+  /** Every chat id in the lists, to tell another chat's messages from this one's. */
+  const knownChatIds = useMemo(() => new Set([...chatsBy.values()].flat().map((c) => c.id)), [chatsBy]);
+  const knownChatIdsRef = useRef(knownChatIds);
+  knownChatIdsRef.current = knownChatIds;
+
   useEffect(() => {
     const key = messagesOf.current;
     if (!key) return;
@@ -539,7 +557,7 @@ function Shell() {
     // A chat left before its messages arrived has nothing worth keeping.
     if (messages.length === 0 && !cache.has(key)) return;
     cache.delete(key);
-    cache.set(key, messages);
+    cache.set(key, ofChat(messages, key.slice(key.indexOf(":") + 1), knownChatIdsRef.current));
     if (cache.size > CACHED_CHATS) cache.delete(cache.keys().next().value!);
   }, [messages]);
 
@@ -700,8 +718,12 @@ function Shell() {
 
   // Ours still on their way show in the open chat with the rest.
   const shownMessages = useMemo(
-    () => withOutbox(messages, selectedKey ? outbox.get(selectedKey) : undefined),
-    [messages, outbox, selectedKey],
+    () =>
+      withOutbox(
+        selectedId ? ofChat(messages, selectedId, knownChatIds) : messages,
+        selectedKey ? outbox.get(selectedKey) : undefined,
+      ),
+    [messages, outbox, selectedKey, selectedId, knownChatIds],
   );
 
   // The chat's history past what was loaded with it, a page at a time.
